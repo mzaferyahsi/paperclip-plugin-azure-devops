@@ -9,6 +9,8 @@ import { makeWriteTools } from './write.ts';
 import { makeReleaseTools } from './release.ts';
 import { makeDeployApprovalTools } from './deploy-approval.ts';
 import { makeBundleTools } from './bundle.ts';
+import { makeStandingTools } from '../standing/tools.ts';
+import { armAutoComplete, cancelAutoComplete, getAutoComplete } from '../autocomplete/engine.ts';
 
 import { NS } from '../namespace.ts';
 
@@ -18,11 +20,15 @@ export type Handler = (args: Record<string, unknown>, run: RunCtx) => Promise<To
 export function makeToolRunner(svc: Service, agentName: (companyId: string, agentId: string) => Promise<string>) {
   const gated = makeGatedTools(svc, agentName);
   const handlers: Record<string, Handler> = {
-    ...makeReadTools(svc), ...makeExploreTools(svc), ...makePlatformTools(svc), ...makeWriteTools(svc, agentName), ...makeReleaseTools(svc), ...makeDeployApprovalTools(svc, agentName), ...makeBundleTools(svc),
+    ...makeReadTools(svc), ...makeExploreTools(svc), ...makePlatformTools(svc), ...makeWriteTools(svc, agentName), ...makeReleaseTools(svc), ...makeDeployApprovalTools(svc, agentName), ...makeBundleTools(svc), ...makeStandingTools(svc),
     ado_pr_complete_apply: gated.ado_pr_complete_apply, ado_pr_abandon_apply: gated.ado_pr_abandon_apply, ado_pipeline_run_create: gated.ado_pipeline_run_create, ado_pr_policy_queue_apply: gated.ado_pr_policy_queue_apply, ado_pipeline_run_cancel_apply: gated.ado_pipeline_run_cancel_apply,
     ado_securefile_pipeline_permission_update: gated.ado_securefile_pipeline_permission_update, ado_variable_group_update: gated.ado_variable_group_update, ado_environment_check_create: gated.ado_environment_check_create,
     ado_pipeline_create: gated.ado_pipeline_create, ado_pipeline_update: gated.ado_pipeline_update, ado_repo_create: gated.ado_repo_create,
     ado_pr_approval_get: gated.ado_pr_approval_get, ado_pr_approval_post: gated.ado_pr_approval_post, ado_pr_gate_post: gated.ado_pr_gate_post,
+    // Scoped auto-complete (ALRAA-3157): arm and hold never call Azure DevOps to complete; the settle does, through completePr.
+    ado_pr_autocomplete_arm_apply: (args, run) => armAutoComplete(svc, svc.host, run, args),
+    ado_pr_autocomplete_cancel_apply: (args, run) => cancelAutoComplete(svc, svc.host, run, args),
+    ado_pr_autocomplete_get: (args, run) => getAutoComplete(svc, svc.host, run, args),
   };
   for (const t of TOOLS) if (!handlers[t.name]) throw new Error(`no handler for tool ${t.name}`);
   return async function run(name: string, params: unknown, ctx: RunCtx): Promise<ToolOut> {
@@ -84,7 +90,9 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   for (const row of rows) {
     if (!row.issue_id) continue;
     const agentOnly = row.gate_mode === 'approvers' && row.status === 'approved' && !!row.approved_by_agent_id;
-    if (!agentOnly) {
+    // A standing action (ALRAA-3117) was approved by its revision, not by a card: the engine checks it again before it queues anything.
+    const standing = row.gate_mode === 'standing_policy' && row.status === 'approved';
+    if (!agentOnly && !standing) {
       if (!row.interaction_id) continue;
       const inter = await host.issues.interaction(row.company_id, row.issue_id, row.interaction_id).catch(() => null);
       // Only resolved cards are worth a call; a pending card costs nothing here.

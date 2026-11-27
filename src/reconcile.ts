@@ -1,5 +1,6 @@
 // Inbox drain and reconciler (spec 6.5, 7.3). Webhooks only schedule fetches; the reconciler is the source of truth.
 import { AdoError } from './ado/client.ts';
+import { settleAutoComplete } from './autocomplete/engine.ts';
 import type { Config } from './config.ts';
 import type { Host } from './host.ts';
 import { NS } from './namespace.ts';
@@ -24,8 +25,11 @@ export async function drainInbox(svc: Service, host: Host, limit = 25): Promise<
       const project = cfg?.projects.find((p) => p.projectId.toLowerCase() === row.project_id);
       if (!cfg || !project || cfg.reconcile.paused) { await finish('skipped', 'company_or_project_not_in_scope'); out.skipped++; continue; }
       const ref = row.resource_ref;
-      if (ref.kind === 'pull_request' && ref.prId && ref.repoId) await svc.syncPr(row.company_id, cfg, project, ref.repoId, ref.prId, `webhook:${row.event_type}`);
-      else if (ref.kind === 'build' && ref.buildId) await svc.syncBuild(row.company_id, cfg, project, ref.buildId, `webhook:${row.event_type}`);
+      if (ref.kind === 'pull_request' && ref.prId && ref.repoId) {
+        await svc.syncPr(row.company_id, cfg, project, ref.repoId, ref.prId, `webhook:${row.event_type}`);
+        // Scoped auto-complete (ALRAA-3157): the same pull request is settled on its own event. A failure here never fails the event.
+        await settleAutoComplete(svc, host, row.company_id, ref.prId).catch(() => 0);
+      } else if (ref.kind === 'build' && ref.buildId) await svc.syncBuild(row.company_id, cfg, project, ref.buildId, `webhook:${row.event_type}`);
       else if (ref.kind === 'work_item' && ref.workItemId) {
         // Only items we already track are refreshed; the rest would cost a call for nothing.
         const known = await svc.store.getWi(row.company_id, cfg.organization.name, project.projectId, ref.workItemId);

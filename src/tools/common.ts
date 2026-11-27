@@ -130,6 +130,11 @@ export async function audit(svc: Service, host: Host, run: RunCtx, action: strin
   await svc.store.audit({ id: host.uuid(), companyId: run.companyId, at: new Date(host.now()).toISOString(), agentId: run.agentId, runId: run.runId, issueId: issueId ?? null, action, target, outcome, detail }).catch(() => {});
 }
 
+/** An audit write that must succeed: a caller that needs the record throws, and decides what to do with the action (ALRAA-3117 round 4). */
+export async function auditRequired(svc: Service, host: Host, run: RunCtx, action: string, target: unknown, outcome: string, issueId?: string | null, detail?: unknown): Promise<void> {
+  await svc.store.audit({ id: host.uuid(), companyId: run.companyId, at: new Date(host.now()).toISOString(), agentId: run.agentId, runId: run.runId, issueId: issueId ?? null, action, target, outcome, detail });
+}
+
 export function workProductStatus(s: PrSnapshot): 'draft' | 'ready_for_review' | 'changes_requested' | 'merged' | 'closed' {
   if (s.status === 'completed') return 'merged';
   if (s.status === 'abandoned') return 'closed';

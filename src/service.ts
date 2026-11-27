@@ -4,6 +4,7 @@ import { AdoApi } from './ado/api.ts';
 import { AdoClient, AdoError, type ClientRole } from './ado/client.ts';
 import { RateGate } from './ado/rate.ts';
 import { currentStatusState, toPrSnapshot, toWiSnapshot, type PrSnapshot, type WiSnapshot } from './ado/model.ts';
+import { BOARD_ACCEPTED_INTERVAL, type TargetControl } from './autocomplete/target-control.ts';
 import type { Config, ProjectConfig, Role } from './config.ts';
 import { deltaEvents, prKey, snapshotChanged, type PrEvent } from './delta.ts';
 import type { Host, IssueRef } from './host.ts';
@@ -29,6 +30,11 @@ interface ClientSet { sig: string; gates: Record<Role, RateGate>; clients: Recor
 export class Service {
   readonly host: Host;
   readonly store: Store;
+  /**
+   * The target basis of scoped auto-complete (ALRAA-3157, ALRAA-3176): the Board-accepted interval, active by default. Withdrawing it (set to
+   * WITHDRAWN_TARGET_CONTROL) stops the route before anything is sent. The switch in the settings still decides whether the route is on at all.
+   */
+  targetControl: TargetControl = BOARD_ACCEPTED_INTERVAL;
   private sets = new Map<string, ClientSet>();
   private adminSets = new Map<string, { sig: string; gate: RateGate; api: AdoApi; identities: AdoApi }>();
   constructor(host: Host) { this.host = host; this.store = new Store(host.db); }
@@ -111,15 +117,31 @@ export class Service {
 
   /** Read side: the reviewer identity carries reads (spreads load across two budgets); the author identity is the fallback. */
   async read<T>(companyId: string, cfg: Config, fn: (api: AdoApi) => Promise<T>): Promise<T> {
+    const { value, book } = await this.readBookingLater(companyId, cfg, fn);
+    await book();
+    return value;
+  }
+
+  /**
+   * The read of `read`, with its connection bookkeeping handed back instead of written: `book()` records it. A successful read returns before any database write,
+   * so a caller that acts on the answer straight away (the completion's last provider check, ALRAA-3176) has no database wait between the answer and its request.
+   * A failed read is booked before it throws, as `read` always did; the failure is then refused by the caller.
+   */
+  async readBookingLater<T>(companyId: string, cfg: Config, fn: (api: AdoApi) => Promise<T>): Promise<{ value: T; book: () => Promise<void> }> {
     try {
-      const out = await fn(this.api(companyId, cfg, 'reviewer'));
-      await this.note(companyId, 'reviewer', cfg);
-      return out;
+      const value = await fn(this.api(companyId, cfg, 'reviewer'));
+      return { value, book: () => this.note(companyId, 'reviewer', cfg) };
     } catch (e) {
       if (e instanceof AdoError && (e.code === 'ado_auth' || e.code === 'ado_rate_limited')) {
-        await this.note(companyId, 'reviewer', cfg, e);
-        try { const out = await fn(this.api(companyId, cfg, 'author')); await this.note(companyId, 'author', cfg); return out; }
-        catch (e2) { await this.note(companyId, 'author', cfg, e2); throw e2; }
+        const reviewerFailed = () => this.note(companyId, 'reviewer', cfg, e);
+        try {
+          const value = await fn(this.api(companyId, cfg, 'author'));
+          return { value, book: async () => { await reviewerFailed(); await this.note(companyId, 'author', cfg); } };
+        } catch (e2) {
+          await reviewerFailed();
+          await this.note(companyId, 'author', cfg, e2);
+          throw e2;
+        }
       }
       throw e;
     }
@@ -182,13 +204,38 @@ export class Service {
     const mine = snap.reviewers.find((r) => (r.id ?? '').toLowerCase() === botId.toLowerCase());
     if (!mine || (mine.vote !== 5 && mine.vote !== 10)) return;
     const expectedVote: 5 | 10 = mine.vote === 10 ? 10 : 5;
+    // A queued policy that shows the current head (not an empty context, ALRAA-3019) is refreshed only when the reviewer identity did not push last.
+    // Checked before the once-per-hour key, so a refusal consumes nothing and the next look may still refresh.
+    const onHead = new Set(snap.policies.filter((p) => p.reviewerQueuedOnHead === true && p.evaluationId && due.includes(p.evaluationId)).map((p) => p.evaluationId!));
+    const pusherOk = onHead.size === 0 || await this.reviewerIsNotLastPusher(api, project, snap, botId);
     for (const p of snap.policies) {
       if (!p.evaluationId || !due.includes(p.evaluationId)) continue;
+      if (onHead.has(p.evaluationId) && !pusherOk) continue;
       const nowIso = new Date(this.host.now()).toISOString();
       const key = `reviewerheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
       if (!(await this.store.once(companyId, key, nowIso))) continue;
       await this.refreshReviewerVote(companyId, cfg, project, snap, botId, p.evaluationId, expectedVote);
     }
+  }
+
+  /**
+   * ALRAA-3019: the identity that pushed the pull request's current head to its source branch, or null when that cannot be shown: a fork pull request
+   * (its source branch is not in the target repository), a failed read, or a newest push that did not set the source ref to this head. Read only.
+   * The caller writes nothing on null (fail closed).
+   */
+  async headPusherId(api: AdoApi, project: ProjectConfig, snap: PrSnapshot): Promise<string | null> {
+    if (snap.forked) return null;
+    try { return await api.headPusherId(project.projectId, snap.repoId, snap.sourceRef, snap.lastMergeSourceCommit); }
+    catch (e) { this.host.log.warn('could not read the last pusher of the source branch', { pr: snap.prId, repo: snap.repoName, error: String((e as Error)?.message ?? e).slice(0, 160) }); return null; }
+  }
+
+  /** ALRAA-3019: true only when the pusher of the current head is known and is not the reviewer identity (case-insensitive). */
+  private async reviewerIsNotLastPusher(api: AdoApi, project: ProjectConfig, snap: PrSnapshot, botId: string): Promise<boolean> {
+    const pr = { pr: snap.prId, repo: snap.repoName };
+    const pusher = await this.headPusherId(api, project, snap);
+    if (!pusher) { this.host.log.info('left a queued reviewer policy on the head alone: the pusher of this head could not be shown', { ...pr }); return false; }
+    if (pusher.toLowerCase() === botId.toLowerCase()) { this.host.log.info('left a queued reviewer policy on the head alone: the reviewer identity pushed this head last', { ...pr }); return false; }
+    return true;
   }
 
   /**

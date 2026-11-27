@@ -17,6 +17,12 @@ export class AdoError extends Error {
   }
 }
 
+/** Thrown by a caller's `beforeSend` check (ALRAA-3117 iteration 4): the request was not sent, so the refusal is definite. */
+export class SendRefused extends Error {
+  readonly code: string;
+  constructor(code: string) { super(code); this.code = code; }
+}
+
 const API = '7.1';
 const ENTRA_SCOPE = '499b84ac-1321-427f-aa17-267ca6975798/.default';
 
@@ -109,7 +115,7 @@ export class AdoClient {
    * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
    * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
    */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void> } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
@@ -123,6 +129,8 @@ export class AdoClient {
       const headers: Record<string, string> = { authorization: await this.authHeader(), accept: opts.accept ?? 'application/json' };
       if (opts.body !== undefined) headers['content-type'] = opts.contentType ?? 'application/json';
       if (opts.etag) headers['if-none-match'] = opts.etag;
+      // The last check before the request leaves. Credential resolution above can wait, so a caller's authority is checked again here. A throw means nothing was sent.
+      if (opts.beforeSend) await opts.beforeSend();
       let res: Response;
       try {
         res = await this.deps.fetch(url.toString(), { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body), redirect: 'manual' });

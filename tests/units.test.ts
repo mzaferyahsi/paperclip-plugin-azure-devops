@@ -5,7 +5,7 @@ import { neutralize, matchesInjection, untrusted, safeResult, assertNoSecretShap
 import { issueKeyFromBranch, issueKeyFromTitle, provenanceMarker, PROVENANCE_RE } from '../src/links.ts';
 import { parseConfig, validateConfig } from '../src/config.ts';
 import { TOOLS, inferHostRisk } from '../src/tools/catalog.ts';
-import { prChipStatus, toPrSnapshot, wiChipStatus, toWiSnapshot } from '../src/ado/model.ts';
+import { prChipStatus, toPrSnapshot, wiChipStatus, toWiSnapshot, isStuckReviewerEvaluation } from '../src/ado/model.ts';
 import { RateGate } from '../src/ado/rate.ts';
 import { deriveNamespace } from '../src/namespace.ts';
 import { readFileSync } from 'node:fs';
@@ -87,7 +87,7 @@ test('config validation: defaults, shared secrets, identical identities, role ov
 });
 
 test('tool catalog: host-inferred risk matches the declared class, names unique, no destructive verbs, manifest in sync', () => {
-  assert.equal(TOOLS.length, 52);
+  assert.equal(TOOLS.length, 56); // 53 + the three scoped auto-complete tools (ALRAA-3157)
   const permissionUpdate = TOOLS.find((t) => t.name === 'ado_securefile_pipeline_permission_update')!;
   assert.equal(permissionUpdate.cls, 'G');
   assert.equal(permissionUpdate.role, 'operator');
@@ -195,4 +195,36 @@ test('review status: the newest status on the iteration wins, whatever order Azu
   assert.equal(currentStatusState([done], 'paperclip', 'review', 2), 'succeeded', 'a status from another iteration is the fallback');
   assert.equal(currentStatusState([{ ...done, context: { genre: 'x', name: 'y' } }], 'paperclip', 'review', 1), 'none');
   assert.equal(currentStatusState([{ ...done, state: 'failed' }], 'paperclip', 'review', 1), 'failed');
+});
+
+// ALRAA-3019: a queued "Minimum number of reviewers" policy is stuck with an empty context (unchanged) or with exactly the current head as its evaluatedSourceCommit.
+test('stuck reviewer predicate: empty context, or only the current head as evaluatedSourceCommit; every other shape is not stuck', () => {
+  const HEAD = 'a'.repeat(40);
+  const rev = (over: Record<string, unknown> = {}) => ({ status: 'queued', configuration: { type: { displayName: 'Minimum number of reviewers' } }, ...over }) as any;
+  assert.equal(isStuckReviewerEvaluation(rev({ context: {} })), true, 'empty context: unchanged');
+  assert.equal(isStuckReviewerEvaluation(rev()), true, 'no context at all: unchanged');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: {} }), HEAD), true, 'empty context does not need the head');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: HEAD } }), HEAD), true, 'the current head');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: HEAD.toUpperCase() } }), HEAD), true, 'the current head in another letter case');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: 'b'.repeat(40) } }), HEAD), false, 'a stale commit');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: HEAD } })), false, 'no current commit given');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: HEAD } }), ''), false, 'an empty current commit');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: HEAD, buildId: 7 } }), HEAD), false, 'an extra context key');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: 42 } }), HEAD), false, 'a non-string value');
+  assert.equal(isStuckReviewerEvaluation(rev({ context: { evaluatedSourceCommit: '' } }), ''), false, 'an empty value');
+  assert.equal(isStuckReviewerEvaluation(rev({ status: 'approved', context: { evaluatedSourceCommit: HEAD } }), HEAD), false, 'not queued');
+  assert.equal(isStuckReviewerEvaluation(rev({ status: 'running', context: {} }), HEAD), false, 'not queued (empty context)');
+  assert.equal(isStuckReviewerEvaluation({ status: 'queued', configuration: { type: { displayName: 'Build' } }, context: { evaluatedSourceCommit: HEAD } } as any, HEAD), false, 'another policy type');
+});
+
+test('snapshot: the reviewer flag covers both shapes, and only the head shape sets reviewerQueuedOnHead', () => {
+  const HEAD = 'a'.repeat(40);
+  const reviewer = (context?: Record<string, unknown>) => ({ evaluationId: 'ev', status: 'queued', ...(context ? { context } : {}), configuration: { isBlocking: true, type: { displayName: 'Minimum number of reviewers' } } });
+  const pr = (evals: unknown[]) => toPrSnapshot('acme', 'dev.azure.com', { pullRequestId: 1, status: 'active', lastMergeSourceCommit: { commitId: HEAD }, repository: { id: 'r', name: 'w', project: { id: 'p', name: 'P' } } } as any, 1, evals as any);
+  const empty = pr([reviewer()]).policies[0]!;
+  assert.equal(empty.reviewerQueued, true); assert.equal(empty.reviewerQueuedOnHead, undefined);
+  const head = pr([reviewer({ evaluatedSourceCommit: HEAD })]).policies[0]!;
+  assert.equal(head.reviewerQueued, true); assert.equal(head.reviewerQueuedOnHead, true);
+  const stale = pr([reviewer({ evaluatedSourceCommit: 'b'.repeat(40) })]).policies[0]!;
+  assert.equal(stale.reviewerQueued, undefined); assert.equal(stale.reviewerQueuedOnHead, undefined);
 });

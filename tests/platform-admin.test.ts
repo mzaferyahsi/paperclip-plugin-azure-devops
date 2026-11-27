@@ -18,8 +18,9 @@ const base = (extra: Record<string, unknown> = {}, admin: unknown = { kind: 'pat
 
 test('default config disables platform administration and has no admin identity', () => {
   const cfg = parseConfig({});
-  const { releaseBundle, ...deployApprovalRest } = cfg.platformAdmin.deployApproval;
+  const { releaseBundle, standingApproval, ...deployApprovalRest } = cfg.platformAdmin.deployApproval;
   assert.equal(releaseBundle.enabled, false); // the release bundle block is covered by release-bundle-config.test.ts
+  assert.equal(standingApproval.enabled, false); // the standing approval block is covered by standing-policy-config.test.ts
   assert.deepEqual({ ...cfg.platformAdmin, deployApproval: deployApprovalRest }, { enabled: false, environments: [], secureFiles: [], pipelineIds: [], variableGroups: [], deployApproval: { enabled: false, approverAgentIds: [], environments: [], deployPipelineIds: [], buildPipelineIds: [], imageRepository: '', sourceBranch: '', releaseVerdictFunctions: { techlead: [], qa: [], security: [] } } });
   assert.equal(cfg.identities.admin, undefined);
   assert.throws(() => requirePlatformAdmin(cfg), (e: unknown) => e instanceof ToolError && e.code === 'not_enabled');
@@ -131,6 +132,6 @@ test('sentinel secret never appears in errors or logs, including a rejected cred
   assert.ok(!JSON.stringify(h.cfg).includes(SENTINEL), 'config holds references only');
 });
 
-test('migration history includes only the additive release verdict and approval status migrations', () => {
-  assert.deepEqual(readdirSync(new URL('../migrations/', import.meta.url)).sort(), ['001_init.sql', '002_approval.sql', '003_approver_user_text.sql', '004_release_verdict.sql', '005_env_approval_status.sql', '006_release_bundle.sql']);
+test('migration history includes only the additive migrations (release verdict, approval status, bundle, standing policy, auto-complete)', () => {
+  assert.deepEqual(readdirSync(new URL('../migrations/', import.meta.url)).sort(), ['001_init.sql', '002_approval.sql', '003_approver_user_text.sql', '004_release_verdict.sql', '005_env_approval_status.sql', '006_release_bundle.sql', '007_standing_policy.sql', '008_autocomplete.sql']);
 });

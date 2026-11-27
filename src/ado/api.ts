@@ -16,6 +16,7 @@ const record = (v: unknown): Record<string, unknown> => v !== null && typeof v =
 const positive = (v: unknown): number => typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : shape();
 const text = (v: unknown): string => typeof v === 'string' && v.length > 0 && v.length <= 1000 ? v : shape();
 const guid = (v: unknown): string => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(v) ? v : shape();
+const strictValues = (r: unknown): unknown[] => (r && typeof r === 'object' && !Array.isArray(r) && Array.isArray((r as { value?: unknown }).value) ? (r as { value: unknown[] }).value : shape());
 const statusOf = (v: unknown, allowed: string[]): string => typeof v === 'string' && allowed.includes(v) ? v : shape();
 const approvalStatuses = ['undefined', 'uninitiated', 'pending', 'approved', 'rejected', 'skipped', 'canceled', 'timedOut', 'failed'];
 const resourceLink = (v: unknown) => {
@@ -58,6 +59,16 @@ export function parseBuildFacts(v: unknown) {
     sourceBranch: text(b.sourceBranch), sourceVersion, reason: statusOf(b.reason, ['none', 'manual', 'individualCI', 'batchedCI', 'schedule', 'scheduleForced', 'userCreated', 'validateShelveset', 'checkInShelveset', 'pullRequest', 'buildCompletion', 'resourceTrigger']),
     requestedFor: { id: guid(record(b.requestedFor).id) }, requestedBy: { id: guid(record(b.requestedBy).id) }, parameters,
   };
+}
+
+/**
+ * The body of a pipeline run: the ref, the pinned commit and the template parameters. Queue and preview both build it here, so the expansion a
+ * standing decision checks is the expansion that is queued (ALRAA-3117).
+ */
+export function runBody(branch: string, parameters?: Record<string, unknown>, commit?: string): Record<string, unknown> {
+  const body: Record<string, unknown> = { resources: { repositories: { self: { refName: branch.startsWith('refs/') ? branch : `refs/heads/${branch}`, ...(commit ? { version: commit } : {}) } } } };
+  if (parameters && Object.keys(parameters).length) body.templateParameters = parameters;
+  return body;
 }
 
 export class AdoApi {
@@ -112,6 +123,20 @@ export class AdoApi {
   async requeuePolicyEvaluation(project: string, evaluationId: string) {
     return (await this.c.request<{ status?: string; evaluationId?: string }>('PATCH', `policy/evaluations/${encodeURIComponent(evaluationId)}`, { project, apiVersion: '7.1-preview.1' })).data;
   }
+  /**
+   * The identity that pushed `expectedHead` to `refName` (full ref name) in this repository, when the newest push to that ref is such a push; otherwise null.
+   * Ref updates are requested, so the push is matched to the exact ref and commit: a push that set another ref, or moved the ref to another commit, is not evidence.
+   * Read only: a plain GET.
+   */
+  async headPusherId(project: string, repo: string, refName: string, expectedHead: string): Promise<string | null> {
+    if (!refName || !/^[0-9a-f]{40}$/i.test(expectedHead)) return null;
+    const r = await this.c.get<{ value?: Array<{ pushedBy?: { id?: string }; refUpdates?: Array<{ name?: string; newObjectId?: string }> }> }>(
+      `${git(repo)}/pushes`, { 'searchCriteria.refName': refName, 'searchCriteria.includeRefUpdates': true, $top: 1 }, project);
+    const push = r?.value?.[0];
+    const id = push?.pushedBy?.id;
+    const setsHead = (push?.refUpdates ?? []).some((u) => u.name === refName && (u.newObjectId ?? '').toLowerCase() === expectedHead.toLowerCase());
+    return setsHead && typeof id === 'string' && id.length > 0 ? id : null;
+  }
   async prStatuses(project: string, repo: string, prId: number) {
     return list<{ id?: number; state?: string; description?: string; context?: { name?: string; genre?: string }; iterationId?: number; creationDate?: string; updatedDate?: string }>(await this.c.get(`${git(repo)}/pullrequests/${prId}/statuses`, undefined, project));
   }
@@ -124,8 +149,45 @@ export class AdoApi {
     const text = String(res.data ?? '');
     return text.length > maxBytes ? { text: text.slice(0, maxBytes), truncated: true } : { text, truncated: false };
   }
+  /** Labels of one pull request (ALRAA-3157: the `hold` label stops an armed auto-complete). Read-only. */
+  async prLabels(project: string, repo: string, prId: number): Promise<Array<{ name?: string; active?: boolean }>> {
+    return list<{ name?: string; active?: boolean }>(await this.c.get(`${git(repo)}/pullrequests/${prId}/labels`, undefined, project));
+  }
   async threads(project: string, repo: string, prId: number) {
     return list<{ id: number; status?: string; threadContext?: { filePath?: string; rightFileStart?: { line?: number } }; comments?: Array<{ id: number; content?: string; author?: { id?: string; displayName?: string }; commentType?: string; isDeleted?: boolean }> }>(await this.c.get(`${git(repo)}/pullrequests/${prId}/threads`, undefined, project));
+  }
+  /**
+   * Strict reads for the auto-complete gates (ALRAA-3157). The generic `list` turns a missing or malformed collection into []; these throw instead, so a
+   * gate that reads them sees "unreadable", never "nothing there". Each entry is checked for the fields the gate decides on.
+   */
+  async threadsChecked(project: string, repo: string, prId: number): Promise<Array<{ status: string | null; comments: Array<{ commentType: string | null }> }>> {
+    return strictValues(await this.c.get(`${git(repo)}/pullrequests/${prId}/threads`, undefined, project)).map((t) => {
+      const o = record(t);
+      const status = o.status === undefined ? null : text(o.status);
+      // A thread without its comment list cannot be shown to be system-only, so it is unreadable, never an empty thread.
+      const rawComments = Array.isArray(o.comments) ? o.comments : shape();
+      return { status, comments: rawComments.map((c) => { const co = record(c); return { commentType: co.commentType === undefined ? null : text(co.commentType) }; }) };
+    });
+  }
+  async prLabelsChecked(project: string, repo: string, prId: number): Promise<Array<{ name: string; active: boolean }>> {
+    return strictValues(await this.c.get(`${git(repo)}/pullrequests/${prId}/labels`, undefined, project)).map((l) => {
+      const o = record(l);
+      const active = o.active === undefined ? true : typeof o.active === 'boolean' ? o.active : shape();
+      return { name: text(o.name), active };
+    });
+  }
+  /**
+   * Every policy evaluation must say whether it is blocking; a policy without that flag would otherwise read as not blocking. Returns the entries as read,
+   * so the auto-complete gates decide on the same list the audit records.
+   */
+  async policyEvaluationsChecked(project: string, projectId: string, prId: number): Promise<AdoPolicyEvaluation[]> {
+    return strictValues(await this.c.get('policy/evaluations', { artifactId: `vstfs:///CodeReview/CodeReviewId/${projectId}/${prId}` }, project, { apiVersion: '7.1-preview.1' })).map((e) => {
+      const o = record(e);
+      const configuration = record(o.configuration);
+      if (typeof configuration.isBlocking !== 'boolean') shape();
+      if (o.status !== undefined) text(o.status);
+      return e as AdoPolicyEvaluation;
+    });
   }
   async createThread(project: string, repo: string, prId: number, body: { content: string; filePath?: string; line?: number; side?: 'source' | 'target'; iteration?: number; status?: string }) {
     const ctx = body.filePath ? (body.side === 'target'
@@ -157,12 +219,13 @@ export class AdoApi {
     if (b.workItemIds?.length) body.workItemRefs = b.workItemIds.map((id) => ({ id: String(id) }));
     return (await this.c.request<AdoPullRequest>('POST', `${git(repo)}/pullrequests`, { project, body })).data;
   }
-  async updatePr(project: string, repo: string, prId: number, patch: Record<string, unknown>) {
-    return (await this.c.request<AdoPullRequest>('PATCH', `${git(repo)}/pullrequests/${prId}`, { project, body: patch })).data;
+  /** `beforeSend` runs right before the request leaves, after the credential is prepared; a throw there means nothing was sent. */
+  async updatePr(project: string, repo: string, prId: number, patch: Record<string, unknown>, beforeSend?: () => Promise<void>) {
+    return (await this.c.request<AdoPullRequest>('PATCH', `${git(repo)}/pullrequests/${prId}`, { project, body: patch, beforeSend })).data;
   }
   /** Completion never sets bypassPolicy: the field is written explicitly as false so a changed server default cannot widen it. */
-  completePr(project: string, repo: string, prId: number, lastMergeSourceCommit: string, o: { mergeStrategy: string; deleteSourceBranch: boolean; transitionWorkItems: boolean }) {
-    return this.updatePr(project, repo, prId, { status: 'completed', lastMergeSourceCommit: { commitId: lastMergeSourceCommit }, completionOptions: { mergeStrategy: o.mergeStrategy, deleteSourceBranch: o.deleteSourceBranch, transitionWorkItems: o.transitionWorkItems, bypassPolicy: false } });
+  completePr(project: string, repo: string, prId: number, lastMergeSourceCommit: string, o: { mergeStrategy: string; deleteSourceBranch: boolean; transitionWorkItems: boolean }, beforeSend?: () => Promise<void>) {
+    return this.updatePr(project, repo, prId, { status: 'completed', lastMergeSourceCommit: { commitId: lastMergeSourceCommit }, completionOptions: { mergeStrategy: o.mergeStrategy, deleteSourceBranch: o.deleteSourceBranch, transitionWorkItems: o.transitionWorkItems, bypassPolicy: false } }, beforeSend);
   }
   abandonPr(project: string, repo: string, prId: number) { return this.updatePr(project, repo, prId, { status: 'abandoned' }); }
 
@@ -214,10 +277,14 @@ export class AdoApi {
     const t = String(res.data ?? '');
     return t.length > maxChars ? t.slice(t.length - maxChars) : t;
   }
-  async queueRun(project: string, pipelineId: number, branch: string, parameters?: Record<string, unknown>, commit?: string) {
-    const body: Record<string, unknown> = { resources: { repositories: { self: { refName: branch.startsWith('refs/') ? branch : `refs/heads/${branch}`, ...(commit ? { version: commit } : {}) } } } };
-    if (parameters && Object.keys(parameters).length) body.templateParameters = parameters;
-    return (await this.c.request<{ id: number; _links?: { web?: { href?: string } }; state?: string }>('POST', `pipelines/${pipelineId}/runs`, { project, body })).data;
+  /** Queue a run. `pipelineVersion` pins the definition revision the run uses (ALRAA-3117): the same version the preview expanded. */
+  /** `beforeSend` runs after the credential is prepared and before the request leaves; a throw there means nothing was sent (standing approval, ALRAA-3117 iteration 4). */
+  async queueRun(project: string, pipelineId: number, branch: string, parameters?: Record<string, unknown>, commit?: string, pipelineVersion?: number, beforeSend?: () => Promise<void>) {
+    return (await this.c.request<{ id: number; _links?: { web?: { href?: string } }; state?: string }>('POST', `pipelines/${pipelineId}/runs`, { project, query: { pipelineVersion }, body: runBody(branch, parameters, commit), beforeSend })).data;
+  }
+  /** The pipeline as Azure DevOps holds it: its `revision` is the version a run can be pinned to. */
+  async pipelineRevision(project: string, pipelineId: number) {
+    return (await this.c.request<{ id?: number; revision?: number }>('GET', `pipelines/${pipelineId}`, { project })).data;
   }
 
   getWorkItem(id: number, expandRelations = false) { return this.c.get<AdoWorkItem>(`wit/workitems/${id}`, expandRelations ? { $expand: 'relations' } : undefined); }
@@ -288,8 +355,8 @@ export class AdoApi {
     const r = await this.c.get<{ value?: Array<{ id?: number; isEnabled?: boolean; isBlocking?: boolean; type?: { displayName?: string }; settings?: Record<string, unknown> }> }>('policy/configurations', { repositoryId, refName }, project);
     return r.value ?? [];
   }
-  async previewPipeline(project: string, pipelineId: number, body: Record<string, unknown>) {
-    return (await this.c.request<{ finalYaml?: string }>('POST', `pipelines/${pipelineId}/preview`, { project, body })).data;
+  async previewPipeline(project: string, pipelineId: number, body: Record<string, unknown>, pipelineVersion?: number) {
+    return (await this.c.request<{ finalYaml?: string }>('POST', `pipelines/${pipelineId}/preview`, { project, query: { pipelineVersion }, body })).data;
   }
   async pipelinePermissions(project: string, resourceType: string, resourceId: string) {
     return (await this.c.request<{ allPipelines?: { authorized?: boolean }; pipelines?: Array<{ id?: number; authorized?: boolean }> }>('GET', `pipelines/pipelinepermissions/${enc(resourceType)}/${enc(resourceId)}`, { project, apiVersion: '7.1-preview.1' })).data;

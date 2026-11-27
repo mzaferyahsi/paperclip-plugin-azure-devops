@@ -15,6 +15,8 @@ import { ConfigError, Service } from './service.ts';
 import { ConfiguredCompanies } from './configured.ts';
 import { TOOLS } from './tools/catalog.ts';
 import { makeToolRunner, settleApprovedActions } from './tools/index.ts';
+import { reconcileStanding } from './standing/engine.ts';
+import { settleAutoComplete } from './autocomplete/engine.ts';
 import { wireOpencodeAgents } from './opencode.ts';
 import { WebhookIngress } from './webhook.ts';
 import { GitBroker } from './gitbroker.ts';
@@ -117,6 +119,10 @@ const plugin = definePlugin({
       try {
         for (const companyId of await host.configuredCompanies()) {
           const cfg = await host.config(companyId); if (!cfg) continue;
+          // Each tick observes the standing policy configuration too: a change the change event missed still retires the grant before the settle below (ALRAA-3117).
+          try { await reconcileStanding(svc, host, companyId, cfg); } catch (e) { ctx.logger.error('standing reconcile on tick failed', { error: String(e).slice(0, 200) }); }
+          // Scoped auto-complete (ALRAA-3157): settled on this tick with the configuration already read; no timer or subscription of its own.
+          try { await settleAutoComplete(svc, host, companyId, undefined, cfg); } catch (e) { ctx.logger.error('settling auto-complete failed', { error: String(e).slice(0, 200) }); }
           for (const r of await wireOpencodeAgents(db, companyId, cfg)) if (r.changed) ctx.logger.info('opencode tools wiring changed', { agent: r.agent, enabled: cfg.agentTools.opencodeNative });
         }
       } catch (e) { ctx.logger.warn('opencode tools wiring failed', { error: String(e).slice(0, 200) }); }
@@ -501,6 +507,11 @@ const plugin = definePlugin({
     if (companyId) configured.note(companyId, newConfig);
     else rt?.log.warn('configuration changed without a company scope; configured companies not updated');
     rt?.ingress.invalidate();
+    // A switched-off or changed standing policy is retired now, not at the next proposal (ALRAA-3117).
+    // The delivered configuration is used as it is: no extra read of the company.
+    if (companyId && rt) {
+      try { await reconcileStanding(rt.svc, rt.host, companyId, parseConfig(newConfig)); } catch (e) { rt.log.error('standing reconcile on configuration change failed', { error: String(e).slice(0, 200) }); }
+    }
   },
 
   async onHealth() { return rt ? rt.health() : { status: 'ok' as const, message: 'starting' }; },

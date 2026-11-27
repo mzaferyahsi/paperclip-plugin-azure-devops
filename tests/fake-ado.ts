@@ -5,11 +5,15 @@ import type { AddressInfo } from 'node:net';
 export interface FakeReviewer { id: string; displayName: string; vote: number; isRequired?: boolean }
 export interface FakePr {
   pullRequestId: number; status: string; isDraft: boolean; title: string; description: string; sourceRefName: string; targetRefName: string; mergeStatus: string;
-  createdBy: { id: string; displayName: string }; reviewers: FakeReviewer[]; lastMergeSourceCommit: { commitId: string }; lastMergeCommit?: { commitId: string };
+  createdBy: { id: string; displayName: string }; reviewers: FakeReviewer[]; lastMergeSourceCommit: { commitId: string }; lastMergeCommit?: { commitId: string }; closedBy?: { id: string }; autoCompleteSetBy?: { id: string };
   repository: { id: string; name: string; project: { id: string; name: string } };
   iterations: number; threads: Array<{ id: number; status: string; comments: Array<{ id: number; content: string }>; threadContext?: unknown }>;
   statuses: Array<{ id: number; state: string; description: string; context: { name: string; genre: string }; iterationId?: number }>;
-  completionOptions?: Record<string, unknown>;
+  completionOptions?: Record<string, unknown>; completionQueueTime?: string;
+  /** The source branch is in this fork repository (ALRAA-3019: a fork pull request is refused by the last-pusher check). */
+  forkSource?: { repository: { id: string; name: string } };
+  /** Labels of the pull request (ALRAA-3157: the `hold` label). Active unless stated. */
+  labels?: Array<{ id: string; name: string; active?: boolean }>;
 }
 export interface Call { method: string; path: string; query: URLSearchParams; auth: string; body: unknown }
 
@@ -17,7 +21,31 @@ export class FakeAdo {
   server!: http.Server; base = ''; login = '';
   calls: Call[] = [];
   prs = new Map<number, FakePr>();
-  evaluations = new Map<number, Array<{ status: string; configuration: { isBlocking: boolean; isEnabled: boolean; type: { displayName: string } } }>>();
+  /** Repositories of the project (GET .../git/repositories). */
+  repos: Array<{ id: string; name: string; defaultBranch?: string }> = [{ id: 'r1', name: 'widgets', defaultBranch: 'refs/heads/main' }];
+  /** Test hook: runs on a completion PATCH before it is checked (a push that lands between the plugin's check and its call). */
+  onCompletePatch: ((pr: FakePr) => void) | null = null;
+  /** Test hook: the next N completions are applied and then answered 500 (the write landed, the answer was lost). */
+  completeLostAnswers = 0;
+  /** Test hook: a completion PATCH is queued, as Azure DevOps queues it while policies are pending: the PR stays active with completionQueueTime set, and the answer is the PR. `drainQueue` completes it. */
+  queueCompletions = false;
+  /** The clock of the queue time (the test host's clock, so the plugin's dispatch time and the queue time are on one timeline). */
+  clock: () => number = () => Date.now();
+  /** Test hook: a completion PATCH is applied, and then its answer is held until the promise resolves (a readback runs while the answer is in flight). */
+  holdCompleteAnswer: Promise<void> | null = null;
+  /** Test hook: completes every queued completion, as Azure DevOps does once its policies pass. */
+  drainQueue(): void {
+    for (const pr of this.prs.values()) if (pr.completionQueueTime && pr.status === 'active') { pr.status = 'completed'; pr.lastMergeCommit = { commitId: 'c'.repeat(40) }; delete pr.completionQueueTime; }
+  }
+  evaluations = new Map<number, Array<{ status: string; configuration: { isBlocking: boolean; isEnabled: boolean; type: { displayName: string } }; context?: Record<string, unknown> }>>();
+  /**
+   * Test hooks for GET .../pushes (the newest push to the ref asked for). `lastPusherId` is its pusher, null = no push listed. `lastPushHead` is the commit
+   * it set the ref to (default: the head of the pull request on that ref). `lastPushRefUpdates` replaces its ref updates (default: that one ref update;
+   * [] = the push reports none).
+   */
+  lastPusherId: string | null = null;
+  lastPushHead: string | null = null;
+  lastPushRefUpdates: Array<{ name: string; newObjectId: string }> | null = null;
   builds = new Map<number, Record<string, unknown>>();
   approvals = new Map<string, Record<string, unknown>>();
   /** Test hooks: apply no decision although the PATCH answers 200; run code on every approvals GET (1-based count). */
@@ -48,6 +76,8 @@ export class FakeAdo {
   clients = new Map<string, string>(); // clientId:secret -> identity id
   tokens = new Map<string, string>(); // access token -> identity id
   failures: Array<{ match: RegExp; status: number; headers?: Record<string, string>; times: number; body?: unknown }> = [];
+  /** Test hook: holds every pipeline run request until this resolves (a queue call in flight). */
+  queueGate: Promise<void> | null = null;
   permBits = new Map<string, number>();
   nextId = 1000; tokenIssued = 0; org = 'acme';
   project = { id: '11111111-1111-4111-8111-111111111111', name: 'Platform' };
@@ -130,7 +160,7 @@ export class FakeAdo {
       const name = url.searchParams.get(g[1] === 'environments' ? 'name' : 'namePattern');
       return send(200, { value: rows.filter((r) => !name || r.name === name) });
     }
-    if ((g = /^\/[^/]+\/_apis\/git\/repositories$/.exec(p)) && req.method === 'GET') return send(200, { value: [{ id: 'r1', name: 'widgets', defaultBranch: 'refs/heads/main' }] });
+    if ((g = /^\/[^/]+\/_apis\/git\/repositories$/.exec(p)) && req.method === 'GET') return send(200, { value: this.repos });
     if ((g = /^\/[^/]+\/_apis\/git\/repositories\/([^/]+)\/pullrequests$/.exec(p))) {
       if (req.method === 'GET') {
         const status = url.searchParams.get('searchCriteria.status') ?? 'active'; const src = url.searchParams.get('searchCriteria.sourceRefName');
@@ -151,15 +181,27 @@ export class FakeAdo {
         if (req.method === 'PATCH') {
           const b = body as Record<string, unknown>;
           if (b.status === 'completed') {
+            this.onCompletePatch?.(pr);
             if ((b.completionOptions as { bypassPolicy?: boolean } | undefined)?.bypassPolicy === true) return send(403, { message: 'bypass refused in test' });
+            // The completion names the head it was checked on: a branch that moved since is refused, as Azure DevOps does (lastMergeSourceCommit).
+            const named = (b.lastMergeSourceCommit as { commitId?: string } | undefined)?.commitId;
+            if (named && named.toLowerCase() !== pr.lastMergeSourceCommit.commitId.toLowerCase()) return send(409, { message: 'TF401027: the source branch moved since the completion was requested' });
             const ev = this.evaluations.get(pr.pullRequestId) ?? [];
             if (ev.some((e) => e.configuration.isBlocking && e.status !== 'approved')) return send(400, { message: 'TF401027: policies not satisfied' });
-            pr.status = 'completed'; pr.lastMergeCommit = { commitId: 'c'.repeat(40) }; pr.completionOptions = b.completionOptions as Record<string, unknown>;
+            if (this.queueCompletions) {
+              pr.completionQueueTime = new Date(this.clock()).toISOString(); pr.completionOptions = b.completionOptions as Record<string, unknown>;
+              if (this.holdCompleteAnswer) await this.holdCompleteAnswer;
+              return send(200, this.view(pr));
+            }
+            pr.status = 'completed'; pr.lastMergeCommit = { commitId: 'c'.repeat(40) }; pr.completionOptions = b.completionOptions as Record<string, unknown>; pr.closedBy = { id: who };
+            if (this.holdCompleteAnswer) await this.holdCompleteAnswer;
+            if (this.completeLostAnswers > 0) { this.completeLostAnswers--; return send(500, { message: 'injected lost answer' }); }
           } else if (b.status === 'abandoned') pr.status = 'abandoned';
           if (typeof b.title === 'string') pr.title = b.title; if (typeof b.description === 'string') pr.description = b.description; if (typeof b.isDraft === 'boolean') pr.isDraft = b.isDraft;
           return send(200, this.view(pr));
         }
       }
+      if (sub === 'labels' && req.method === 'GET') return send(200, { value: (pr.labels ?? []).map((l) => ({ active: true, ...l })) });
       if (sub === 'iterations') return send(200, { value: Array.from({ length: pr.iterations }, (_, i) => ({ id: i + 1 })) });
       if ((g = /^iterations\/(\d+)\/changes$/.exec(sub))) return send(200, { changeEntries: [{ changeType: 'edit', item: { path: '/apps/x/app.yaml' } }] });
       if (sub === 'statuses') {
@@ -194,6 +236,7 @@ export class FakeAdo {
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)$/.exec(p))) { const b = this.builds.get(Number(g[1])); return b ? send(200, b) : send(404, { message: 'no build' }); }
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/timeline$/.exec(p))) return send(200, { records: [{ id: 't1', type: 'Task', name: 'Deploy', result: 'failed', log: { id: 7 } }] });
     if ((g = /^\/[^/]+\/_apis\/build\/builds\/(\d+)\/logs\/(\d+)$/.exec(p))) return send(200, 'line1\nline2\nerror: boom\n');
+    if (this.queueGate && req.method === 'POST' && /\/_apis\/pipelines\/\d+\/runs$/.test(p)) await this.queueGate;
     if ((g = /^\/[^/]+\/_apis\/pipelines\/(\d+)\/runs$/.exec(p))) { const id = this.nextId++; return send(200, { id, state: 'inProgress', _links: { web: { href: `https://dev.azure.com/${this.org}/p/_build/results?buildId=${id}` } } }); }
     if ((g = /^\/_apis\/wit\/workitems\/(\d+)$/.exec(p))) {
       const wi = this.workItems.get(Number(g[1])); if (!wi) return send(404, { message: 'TF401232: Work item does not exist' });
@@ -208,6 +251,12 @@ export class FakeAdo {
     if (p === '/_apis/hooks/subscriptions') return send(200, { value: [] });
     // exploration fixtures
     if (/\/_apis\/git\/repositories\/[^/]+\/items$/.test(p) && url.searchParams.get('scopePath')) return send(200, { value: [{ path: url.searchParams.get('scopePath'), isFolder: true }, { path: '/apps', isFolder: true }, { path: '/README.md', isFolder: false, size: 12 }] });
+    if (/\/_apis\/git\/repositories\/[^/]+\/pushes$/.test(p) && req.method === 'GET') {
+      const ref = url.searchParams.get('searchCriteria.refName') ?? '';
+      const head = this.lastPushHead ?? [...this.prs.values()].find((x) => x.sourceRefName === ref)?.lastMergeSourceCommit.commitId ?? 'a'.repeat(40);
+      const refUpdates = this.lastPushRefUpdates ?? [{ name: ref, newObjectId: head }];
+      return send(200, { value: this.lastPusherId ? [{ pushId: 1, date: '2026-11-25T10:00:00Z', pushedBy: { id: this.lastPusherId, displayName: 'Pusher' }, refUpdates }] : [] });
+    }
     if (/\/_apis\/git\/repositories\/[^/]+\/refs$/.test(p)) return send(200, { value: [{ name: 'refs/heads/alice/eng-1-x', objectId: 'a'.repeat(40), creator: { displayName: 'Author', uniqueName: 'secret@example.com' } }] });
     if (/\/_apis\/git\/repositories\/[^/]+\/commits$/.test(p)) return send(200, { value: [{ commitId: 'b'.repeat(40), comment: 'first line\nsecond', author: { name: 'A', email: 'a@example.com', date: '2026-10-27T10:00:00Z' } }] });
     if (/\/_apis\/build\/definitions$/.test(p) && req.method === 'POST') return send(200, { id: 200, name: (body as { name: string }).name, revision: 1 });
@@ -254,6 +303,6 @@ export class FakeAdo {
     return send(404, { message: `fake: no route ${req.method} ${p}` });
   }
   private view(pr: FakePr): Record<string, unknown> {
-    const { iterations: _i, threads: _t, statuses: _s, ...rest } = pr; return rest;
+    const { iterations: _i, threads: _t, statuses: _s, labels: _l, ...rest } = pr; return rest;
   }
 }

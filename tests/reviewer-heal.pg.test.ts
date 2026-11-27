@@ -402,3 +402,175 @@ ok('a Build policy with no build is requeued once, 8 minutes after the first loo
   assert.deepEqual(seen, [0, 0, 0, 0, 1, 1], 'one requeue, at the look 8 minutes after the first look');
   assert.deepEqual(votesWritten(653), [], 'a Build policy never changes a vote');
 });
+
+// --- ALRAA-3019: a queued reviewer policy that already shows the current head as evaluatedSourceCommit (KippiOwl !362) ---
+// The reviewer identity must not be the last pusher of the source branch, and a failed pushes read writes nothing (fail closed).
+const AUTHOR = 'author-bot';
+const HEAD = 'a'.repeat(40);
+const onHeadStuck = (over: Record<string, unknown> = {}) => stuck({ context: { evaluatedSourceCommit: HEAD }, ...over });
+/** Pushes reads since call index `from` (the fake keeps every call of the file). */
+const pushesSince = (from: number) => fake.calls.slice(from).filter((c) => c.method === 'GET' && /\/pushes$/.test(c.path)).length;
+const resetPushes = () => { fake.lastPusherId = null; fake.lastPushHead = null; fake.lastPushRefUpdates = null; fake.failures.length = 0; };
+
+ok('a queued reviewer policy on the current head, bot vote 10, last pushed by another identity: zeroed, restored to 10, not re-evaluated', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  const mark = fake.calls.length;
+  add(700, bot(10), [onHeadStuck()]);
+  await twoLooks(700);
+  assert.deepEqual(votesWritten(700), [0, 10], 'zero, then restore to the original vote');
+  assert.equal(voteOf(700), 10);
+  assert.equal(policyWrites(700), 0, 'no policy re-evaluation for a reviewer policy');
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 1);
+  assert.equal(pushesSince(mark) > 0, true, 'the last pusher was read for the head shape');
+  resetPushes();
+});
+
+ok('the same head shape with the bot vote 5 restores 5', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(701, bot(5), [onHeadStuck()]);
+  await twoLooks(701);
+  assert.deepEqual(votesWritten(701), [0, 5]);
+  assert.equal(voteOf(701), 5);
+  resetPushes();
+});
+
+ok('the head shape: the reviewer identity is the last pusher, so nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = BOT;
+  add(702, bot(10), [onHeadStuck()]);
+  await twoLooks(702);
+  assert.deepEqual(reviewerPuts(702), [], 'no reviewer write when the bot pushed last');
+  assert.equal(policyWrites(702), 0);
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 0);
+  resetPushes();
+});
+
+ok('the head shape: the last-pusher read fails, so nothing is written (fail closed)', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(703, bot(10), [onHeadStuck()]);
+  await look(703); h!.now.t += 9 * MIN;
+  fake.fail(/GET .*\/pushes$/, 500, 20);
+  try { await look(703); } finally { fake.failures.length = 0; }
+  assert.deepEqual(reviewerPuts(703), [], 'no reviewer write without a confirmed last pusher');
+  assert.equal(policyWrites(703), 0);
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 0);
+  resetPushes();
+});
+
+ok('the head shape: no pusher listed at all, so nothing is written (fail closed)', async () => {
+  resetSleep(); resetPushes();
+  add(704, bot(10), [onHeadStuck()]);
+  await twoLooks(704);
+  assert.deepEqual(reviewerPuts(704), [], 'an empty pushes list is not proof that the bot did not push');
+});
+
+ok('the head shape: bot vote 0, -5 or absent, and another reviewer with 10 only: nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  const cases: Array<[number, Array<{ id: string; displayName: string; vote: number }>, string]> = [
+    [705, bot(0), 'bot vote 0'],
+    [706, bot(-5), 'bot vote -5'],
+    [707, [{ id: HUMAN, displayName: 'Human', vote: 10 }], 'bot absent, another reviewer voted 10'],
+  ];
+  for (const [pr, reviewers, label] of cases) {
+    add(pr, reviewers, [onHeadStuck()]);
+    await twoLooks(pr);
+    assert.deepEqual(reviewerPuts(pr), [], `${label}: no reviewer vote is written`);
+    assert.equal(policyWrites(pr), 0, `${label}: no policy re-evaluation`);
+  }
+  resetPushes();
+});
+
+ok('the head shape with a stale commit in the context: nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(708, bot(10), [onHeadStuck({ context: { evaluatedSourceCommit: 'b'.repeat(40) } })]);
+  await twoLooks(708);
+  assert.deepEqual(reviewerPuts(708), [], 'a stale evaluation is not stuck on this head');
+  resetPushes();
+});
+
+ok('the head shape with an extra context key: nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(709, bot(10), [onHeadStuck({ context: { evaluatedSourceCommit: HEAD, buildId: 7 } })]);
+  await twoLooks(709);
+  assert.deepEqual(reviewerPuts(709), []);
+  resetPushes();
+});
+
+ok('the head shape: a draft, a non-active pull request and a non-blocking policy are not refreshed', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(710, bot(10), [onHeadStuck()]); fake.prs.get(710)!.isDraft = true;
+  add(711, bot(10), [onHeadStuck()]); fake.prs.get(711)!.status = 'completed';
+  add(712, bot(10), [onHeadStuck({ configuration: { isBlocking: false, isEnabled: true, type: { displayName: 'Minimum number of reviewers' } } })]);
+  for (const pr of [710, 711, 712]) await twoLooks(pr);
+  for (const pr of [710, 711, 712]) assert.deepEqual(votesWritten(pr), [], `PR ${pr}: no vote written`);
+  resetPushes();
+});
+
+ok('the head shape: a look less than 8 minutes after the first is not refreshed; the second look in the same hour is not refreshed again', async () => {
+  resetSleep(); resetPushes(); hourAligned();
+  fake.lastPusherId = AUTHOR;
+  add(713, bot(10), [onHeadStuck()]);
+  await look(713); h!.now.t += 4 * MIN; await look(713);
+  assert.deepEqual(votesWritten(713), [], 'not yet 8 minutes');
+  h!.now.t += 5 * MIN; await look(713);
+  assert.deepEqual(votesWritten(713), [0, 10], 'refreshed once, 9 minutes after the first look');
+  h!.now.t += 9 * MIN; await look(713);
+  assert.deepEqual(votesWritten(713), [0, 10], 'same hour: no second refresh');
+  resetPushes();
+});
+
+ok('the empty-context shape reads no pusher at all (its behaviour is unchanged)', async () => {
+  resetSleep(); resetPushes();
+  const mark = fake.calls.length;
+  add(714, bot(10), [stuck()]);
+  await twoLooks(714);
+  assert.deepEqual(votesWritten(714), [0, 10]);
+  assert.equal(pushesSince(mark), 0, 'no pushes read for an empty-context evaluation');
+});
+
+// ALRAA-3019 review: the pusher is taken only from a push that set the exact source ref to this head. Anything else is unknown, so nothing is written.
+ok('the head shape: the newest push moved the source ref to another commit than this head, so it does not show who pushed this head: nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR; fake.lastPushHead = 'c'.repeat(40);
+  add(715, bot(10), [onHeadStuck()]);
+  await twoLooks(715);
+  assert.deepEqual(reviewerPuts(715), [], 'a push to a newer commit is not evidence for this head');
+  assert.equal(policyWrites(715), 0);
+  resetPushes();
+});
+
+ok('the head shape: the newest push reports no ref update at all (missing evidence): nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR; fake.lastPushRefUpdates = [];
+  add(716, bot(10), [onHeadStuck()]);
+  await twoLooks(716);
+  assert.deepEqual(reviewerPuts(716), []);
+  resetPushes();
+});
+
+ok('the head shape: the newest push set another ref to this head (a same-named ref elsewhere): nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR; fake.lastPushRefUpdates = [{ name: 'refs/heads/other-branch', newObjectId: HEAD }];
+  add(717, bot(10), [onHeadStuck()]);
+  await twoLooks(717);
+  assert.deepEqual(reviewerPuts(717), [], 'the ref update is for another ref');
+  resetPushes();
+});
+
+ok('the head shape on a fork pull request: refused without reading the target repository, nothing is written', async () => {
+  resetSleep(); resetPushes();
+  fake.lastPusherId = AUTHOR;
+  add(718, bot(10), [onHeadStuck()]); fake.prs.get(718)!.forkSource = { repository: { id: 'fork-repo', name: 'fork' } };
+  const mark = fake.calls.length;
+  await twoLooks(718);
+  assert.deepEqual(reviewerPuts(718), [], 'the source branch is in the fork, not in the target repository');
+  assert.equal(pushesSince(mark), 0, 'the target repository is not asked for pushes of a fork branch');
+  resetPushes();
+});

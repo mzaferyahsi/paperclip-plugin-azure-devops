@@ -37,7 +37,19 @@ export interface DeployApprovalConfig {
   imageRepository: string; sourceBranch: string; releaseVerdictFunctions: { techlead: string[]; qa: string[]; security: string[] };
   /** One human approval for the staging build (140) and deploy (138) pair. Off by default. */
   releaseBundle: ReleaseBundleConfig;
+  /** Standing approval for the staging build (140) and deploy (138) pair (ALRAA-3117). Off by default; see docs/standing-policy.md. */
+  standingApproval: StandingApprovalConfig;
 }
+/** A scoped standing approval: while a human-activated revision is in force, proposals by the listed operator agents for 140 and 138 on main are applied without an approver card. */
+export interface StandingApprovalConfig {
+  enabled: boolean; policyId: string; grantRef: string; grantIssueId: string; projectId: string;
+  buildPipelineId: number; deployPipelineId: number; environment: string; environmentId: number; proposerAgentIds: string[]; approverUserIds: string[];
+  notBefore: string; expiresAt: string; maxCommitsBehind: number; maxRunsPerDay: number;
+}
+export const STANDING_MAX_WINDOW_MS = 35 * 24 * 3600_000;
+/** The only scope a standing approval can ever grant (ALRAA-3117). Fixed in code: no setting widens it, and the runtime checks use these values, not the configuration. */
+export const STANDING_FIXED = { org: 'alroze', project: 'alroze-technologies', buildPipelineId: 140, deployPipelineId: 138, branch: 'refs/heads/main' } as const;
+export const STANDING_DEFAULTS = { maxCommitsBehind: 5, maxRunsPerDay: 5 } as const;
 export interface ReleaseBundleConfig {
   enabled: boolean; projectId: string; buildPipelineId: number; deployPipelineId: number; proposerAgentIds: string[]; approverUserIds: string[];
   ttlMinutes: number; proposalTtlMinutes: number; maxBuildAttempts: number; maxCommitsBehind: number; maxProposalsPerAgentPerDay: number;
@@ -47,7 +59,17 @@ export interface VariableGroupAdmin { name: string; secrets: Record<string, Secr
 export const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_.]{0,99}$/;
 export const PLATFORM_ADMIN_MAX_GROUPS = 20;
 export const PLATFORM_ADMIN_MAX_SECRETS_PER_GROUP = 30;
-export interface PlatformAdminConfig { enabled: boolean; environments: string[]; secureFiles: string[]; pipelineIds: number[]; variableGroups: VariableGroupAdmin[]; deployApproval: DeployApprovalConfig }
+/** Scoped, head-bound auto-complete (ALRAA-3157, design ALRAA-3153). Fixed in code: the only pull requests it may complete. No setting widens it. */
+export const AUTOCOMPLETE_FIXED = { org: 'alroze', project: 'alroze-technologies', repository: 'KippiOwl', targetRef: 'refs/heads/main' } as const;
+export const AUTOCOMPLETE_DEFAULTS = { armTtlMinutes: 1440, maxCompletionsPerDay: 10, mergeStrategy: 'squash', deleteSourceBranch: true, requiredVerdictFunctions: ['security'] } as const;
+export const AUTOCOMPLETE_MAX_TTL_MINUTES = 4320;
+export const AUTOCOMPLETE_MAX_PER_DAY = 20;
+/** Who may arm a completion (author agents of the pull request, operators) and the readiness settings. Shipped off. */
+export interface AutoCompleteConfig {
+  enabled: boolean; proposerAgentIds: string[]; requiredVerdictFunctions: string[]; armTtlMinutes: number; maxCompletionsPerDay: number;
+  mergeStrategy: 'squash' | 'noFastForward'; deleteSourceBranch: boolean;
+}
+export interface PlatformAdminConfig { enabled: boolean; environments: string[]; secureFiles: string[]; pipelineIds: number[]; variableGroups: VariableGroupAdmin[]; deployApproval: DeployApprovalConfig; /** Present only when configured; autoCompleteOf gives the off default. */ autoComplete?: AutoCompleteConfig }
 export const PLATFORM_ADMIN_MAX_NAMES = 20;
 export const PLATFORM_ADMIN_MAX_PIPELINES = 50;
 /** Name shape for environments and secure files (same as NAME in tools/explore.ts, without the wildcard use). */
@@ -97,7 +119,7 @@ function parseDeployApproval(v: unknown): DeployApprovalConfig {
   const bad = () => { throw new Error('Invalid platformAdmin.deployApproval configuration'); };
   if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
   const d = rec(v);
-  const keys = ['enabled', 'approverAgentIds', 'environments', 'deployPipelineIds', 'buildPipelineIds', 'imageRepository', 'sourceBranch', 'releaseVerdictFunctions', 'releaseBundle'];
+  const keys = ['enabled', 'approverAgentIds', 'environments', 'deployPipelineIds', 'buildPipelineIds', 'imageRepository', 'sourceBranch', 'releaseVerdictFunctions', 'releaseBundle', 'standingApproval'];
   if (Object.keys(d).some(k => !keys.includes(k))) bad();
   if (d.enabled !== undefined && typeof d.enabled !== 'boolean') bad();
   for (const key of ['imageRepository', 'sourceBranch']) if (d[key] !== undefined && (typeof d[key] !== 'string' || (d[key] as string).length > 200)) bad();
@@ -115,6 +137,27 @@ function parseDeployApproval(v: unknown): DeployApprovalConfig {
     imageRepository: str(d.imageRepository), sourceBranch: str(d.sourceBranch),
     releaseVerdictFunctions: { techlead: array<string>(vf.techlead, 20, 'string'), qa: array<string>(vf.qa, 20, 'string'), security: array<string>(vf.security, 20, 'string') },
     releaseBundle: parseReleaseBundle(d.releaseBundle),
+    standingApproval: parseStandingApproval(d.standingApproval),
+  };
+}
+
+/** Strict parser for the standing approval block. Range and cross-field rules are returned by validateConfig. */
+function parseStandingApproval(v: unknown): StandingApprovalConfig {
+  const bad = () => { throw new Error('Invalid platformAdmin.deployApproval.standingApproval configuration'); };
+  if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
+  const r = rec(v);
+  const keys = ['enabled', 'policyId', 'grantRef', 'grantIssueId', 'projectId', 'buildPipelineId', 'deployPipelineId', 'environment', 'environmentId', 'proposerAgentIds', 'approverUserIds', 'notBefore', 'expiresAt', 'maxCommitsBehind', 'maxRunsPerDay'];
+  if (Object.keys(r).some(k => !keys.includes(k))) bad();
+  if (r.enabled !== undefined && typeof r.enabled !== 'boolean') bad();
+  for (const k of ['policyId', 'grantRef', 'grantIssueId', 'projectId', 'environment', 'notBefore', 'expiresAt']) if (r[k] !== undefined && (typeof r[k] !== 'string' || (r[k] as string).length > 200)) bad();
+  const num = (key: string, d: number): number => { const x = r[key]; if (x === undefined) return d; if (typeof x !== 'number' || !Number.isSafeInteger(x)) { bad(); return d; } return x; };
+  const list = (key: string, max: number): string[] => { const x = r[key]; if (x === undefined) return []; if (!Array.isArray(x) || x.length > max || x.some(y => typeof y !== 'string' || y.length > 200)) { bad(); return []; } return x as string[]; };
+  return {
+    enabled: r.enabled === true, policyId: str(r.policyId), grantRef: str(r.grantRef), grantIssueId: str(r.grantIssueId), projectId: str(r.projectId),
+    buildPipelineId: num('buildPipelineId', 0), deployPipelineId: num('deployPipelineId', 0), environment: str(r.environment), environmentId: num('environmentId', 0),
+    proposerAgentIds: list('proposerAgentIds', 2), approverUserIds: list('approverUserIds', 10),
+    notBefore: str(r.notBefore), expiresAt: str(r.expiresAt),
+    maxCommitsBehind: num('maxCommitsBehind', STANDING_DEFAULTS.maxCommitsBehind), maxRunsPerDay: num('maxRunsPerDay', STANDING_DEFAULTS.maxRunsPerDay),
   };
 }
 
@@ -139,10 +182,30 @@ function parseReleaseBundle(v: unknown): ReleaseBundleConfig {
   };
 }
 
+/** Strict parser for the auto-complete block (ALRAA-3157): unknown keys and wrong types throw; ranges and cross-field rules are returned by validateConfig. */
+function parseAutoComplete(v: unknown): AutoCompleteConfig {
+  const bad = () => { throw new Error('Invalid platformAdmin.autoComplete configuration'); };
+  if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
+  const r = rec(v);
+  const keys = ['enabled', 'proposerAgentIds', 'requiredVerdictFunctions', 'armTtlMinutes', 'maxCompletionsPerDay', 'mergeStrategy', 'deleteSourceBranch'];
+  if (Object.keys(r).some((k) => !keys.includes(k))) bad();
+  if (r.enabled !== undefined && typeof r.enabled !== 'boolean') bad();
+  if (r.deleteSourceBranch !== undefined && typeof r.deleteSourceBranch !== 'boolean') bad();
+  if (r.mergeStrategy !== undefined && r.mergeStrategy !== 'squash' && r.mergeStrategy !== 'noFastForward') bad();
+  const num = (key: string, d: number): number => { const x = r[key]; if (x === undefined) return d; if (typeof x !== 'number' || !Number.isSafeInteger(x)) { bad(); return d; } return x; };
+  const list = (key: string, max: number, d: readonly string[]): string[] => { const x = r[key]; if (x === undefined) return [...d]; if (!Array.isArray(x) || x.length > max || x.some((y) => typeof y !== 'string' || y.length > 100)) { bad(); return []; } return x as string[]; };
+  return {
+    enabled: r.enabled === true, proposerAgentIds: list('proposerAgentIds', 10, []),
+    requiredVerdictFunctions: list('requiredVerdictFunctions', 10, AUTOCOMPLETE_DEFAULTS.requiredVerdictFunctions).map((x) => x.toLowerCase()),
+    armTtlMinutes: num('armTtlMinutes', AUTOCOMPLETE_DEFAULTS.armTtlMinutes), maxCompletionsPerDay: num('maxCompletionsPerDay', AUTOCOMPLETE_DEFAULTS.maxCompletionsPerDay),
+    mergeStrategy: r.mergeStrategy === 'noFastForward' ? 'noFastForward' : 'squash', deleteSourceBranch: r.deleteSourceBranch !== false,
+  };
+}
+
 function parsePlatformAdmin(v: unknown): PlatformAdminConfig {
   const p = rec(v);
   return {
-    enabled: p.enabled === true, deployApproval: parseDeployApproval(p.deployApproval),
+    enabled: p.enabled === true, deployApproval: parseDeployApproval(p.deployApproval), ...(p.autoComplete !== undefined ? { autoComplete: parseAutoComplete(p.autoComplete) } : {}),
     environments: strs(p.environments).slice(0, 200), secureFiles: strs(p.secureFiles).slice(0, 200),
     pipelineIds: Array.isArray(p.pipelineIds) ? (p.pipelineIds as unknown[]).slice(0, 200).filter((x): x is number => typeof x === 'number') : [],
     variableGroups: Array.isArray(p.variableGroups) ? (p.variableGroups as unknown[]).slice(0, 100).map((g) => {
@@ -296,7 +359,78 @@ export function validateConfig(cfg: Config): { ok: boolean; errors: string[]; wa
   if ((da.enabled || da.imageRepository) && !/^[a-z0-9]+(?:[.-][a-z0-9]+)*(?::[0-9]+)?\/[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*$/.test(da.imageRepository)) deployError('imageRepository must be an exact registry/repository, without tags, digests or wildcards');
   if ((da.enabled || da.sourceBranch) && (!/^refs\/heads\/[A-Za-z0-9._/-]+$/.test(da.sourceBranch) || da.sourceBranch.includes('..') || da.sourceBranch.endsWith('/'))) deployError('sourceBranch must be an exact refs/heads branch');
   validateReleaseBundle(cfg, errors);
+  validateStandingApproval(cfg, errors);
+  validateAutoComplete(cfg, errors);
   return { ok: errors.length === 0, errors, warnings };
+}
+
+/** The auto-complete block as it applies: the configured one, or the default (off). */
+export function autoCompleteOf(cfg: Config): AutoCompleteConfig { return cfg.platformAdmin.autoComplete ?? parseAutoComplete(undefined); }
+
+/** Auto-complete rules (ALRAA-3157). Bounds always hold; the scope and the agents are checked when enabled. */
+function validateAutoComplete(cfg: Config, errors: string[]): void {
+  const ac = autoCompleteOf(cfg);
+  const e = (m: string) => errors.push(`platformAdmin.autoComplete: ${m}`);
+  const within = (name: string, x: number, min: number, max: number) => { if (!Number.isInteger(x) || x < min || x > max) e(`${name} must be between ${min} and ${max}`); };
+  within('armTtlMinutes', ac.armTtlMinutes, 15, AUTOCOMPLETE_MAX_TTL_MINUTES); within('maxCompletionsPerDay', ac.maxCompletionsPerDay, 1, AUTOCOMPLETE_MAX_PER_DAY);
+  if (!ac.requiredVerdictFunctions.includes('security')) e('requiredVerdictFunctions must include security');
+  if (!ac.enabled) return;
+  if (cfg.organization.name.toLowerCase() !== AUTOCOMPLETE_FIXED.org) e(`organization must be ${AUTOCOMPLETE_FIXED.org}`);
+  if (!cfg.projects.some((p) => p.name.toLowerCase() === AUTOCOMPLETE_FIXED.project)) e(`the ${AUTOCOMPLETE_FIXED.project} project must be in projects[]`);
+  if (!ac.proposerAgentIds.length) e('proposerAgentIds needs at least one author or operator agent');
+  const is = (ids: string[], id: string) => ids.some((x) => x.toLowerCase() === id.toLowerCase());
+  for (const id of ac.proposerAgentIds) {
+    if (!UUID.test(id)) e('proposerAgentIds holds an invalid agent id');
+    if (!is([...cfg.roles.authorAgentIds, ...cfg.roles.operatorAgentIds], id)) e('every proposer must be an author or an operator agent');
+    if (is(cfg.roles.reviewerAgentIds, id) || is(cfg.approval.approverAgentIds, id)) e('a proposer cannot be a reviewer or an approver');
+  }
+  for (const fn of ac.requiredVerdictFunctions) if (!(cfg.approval.verdictFunctions[fn] ?? []).length) e(`no agent is assigned to the "${fn}" verdict function`);
+}
+
+/** Standing approval rules (ALRAA-3117). Checked only when enabled, except the bounds, which always hold. */
+function validateStandingApproval(cfg: Config, errors: string[]): void {
+  const sa = cfg.platformAdmin.deployApproval.standingApproval, da = cfg.platformAdmin.deployApproval;
+  const e = (m: string) => errors.push(`platformAdmin.deployApproval.standingApproval: ${m}`);
+  const within = (name: string, x: number, min: number, max: number) => { if (!Number.isInteger(x) || x < min || x > max) e(`${name} must be between ${min} and ${max}`); };
+  within('maxCommitsBehind', sa.maxCommitsBehind, 0, 20); within('maxRunsPerDay', sa.maxRunsPerDay, 1, 20);
+  if (!sa.enabled) return;
+  if (!cfg.platformAdmin.enabled || !da.enabled || !cfg.identities.admin) e('enabled requires platformAdmin.enabled, deployApproval.enabled and identities.admin');
+  if (!cfg.identities.author) e('enabled requires identities.author');
+  if (!/^[a-z0-9][a-z0-9-]{2,63}$/.test(sa.policyId)) e('policyId must be 3 to 64 lower-case letters, digits or hyphens');
+  if (!sa.grantRef.trim()) e('grantRef is required: the decision revision that grants this policy');
+  if (!UUID.test(sa.grantIssueId)) e('grantIssueId must be the id of the issue that carries the activation card');
+  const project = cfg.projects.find(p => p.projectId.toLowerCase() === sa.projectId.toLowerCase());
+  if (!sa.projectId || !project) e('projectId must be one of projects[]');
+  // Fixed scope: any other organization, project or pipeline is refused here, even when it is in the general allowlists.
+  if (cfg.organization.name.toLowerCase() !== STANDING_FIXED.org) e(`organization must be ${STANDING_FIXED.org}`);
+  if (project && project.name.toLowerCase() !== STANDING_FIXED.project) e(`projectId must be the ${STANDING_FIXED.project} project`);
+  if (sa.buildPipelineId !== STANDING_FIXED.buildPipelineId || sa.deployPipelineId !== STANDING_FIXED.deployPipelineId) e(`pipelines are fixed: build ${STANDING_FIXED.buildPipelineId}, deploy ${STANDING_FIXED.deployPipelineId}`);
+  if (!da.imageRepository) e('deployApproval.imageRepository is required');
+  if (da.sourceBranch !== 'refs/heads/main') e('deployApproval.sourceBranch must be refs/heads/main');
+  for (const [name, id, list] of [['buildPipelineId', sa.buildPipelineId, da.buildPipelineIds], ['deployPipelineId', sa.deployPipelineId, da.deployPipelineIds]] as const) {
+    if (!Number.isSafeInteger(id) || id <= 0) e(`${name} is required`);
+    else if (!list.includes(id)) e(`${name} must be in deployApproval.${name === 'buildPipelineId' ? 'buildPipelineIds' : 'deployPipelineIds'}`);
+  }
+  if (sa.buildPipelineId === sa.deployPipelineId) e('buildPipelineId and deployPipelineId must differ');
+  if (!da.environments.includes(sa.environment)) e('environment must be one of deployApproval.environments (the private staging environment)');
+  // The environment is pinned by its Azure DevOps id as well as its name: the id is what the run's target is checked against (ALRAA-3117 round 2).
+  if (!Number.isSafeInteger(sa.environmentId) || sa.environmentId <= 0) e('environmentId is required: the Azure DevOps id of the private staging environment');
+  if (!sa.proposerAgentIds.length) e('proposerAgentIds needs one or two operator agents');
+  if (new Set(sa.proposerAgentIds.map(x => x.toLowerCase())).size !== sa.proposerAgentIds.length) e('proposerAgentIds lists an agent twice');
+  const releaseAgents = Object.values(da.releaseVerdictFunctions).flat();
+  const is = (ids: string[], id: string) => ids.some(x => x.toLowerCase() === id.toLowerCase());
+  for (const id of sa.proposerAgentIds) {
+    if (!UUID.test(id)) e('proposerAgentIds holds an invalid agent id');
+    if (!is(cfg.roles.operatorAgentIds, id)) e('every proposer must be in roles.operatorAgentIds (only operators may queue runs)');
+    if (is(cfg.roles.reviewerAgentIds, id) || is(releaseAgents, id) || is(da.approverAgentIds, id)) e('a proposer cannot be a reviewer, a release attestation agent or an approver');
+  }
+  if (!sa.approverUserIds.length || sa.approverUserIds.some(x => !x.trim())) e('approverUserIds is required: the people who may activate the policy');
+  const from = Date.parse(sa.notBefore), until = Date.parse(sa.expiresAt);
+  if (!Number.isFinite(from) || !Number.isFinite(until)) e('notBefore and expiresAt must be ISO 8601 times');
+  else {
+    if (until <= from) e('expiresAt must be after notBefore');
+    if (until - from > STANDING_MAX_WINDOW_MS) e('the validity window may be at most 35 days');
+  }
 }
 
 function validateReleaseBundle(cfg: Config, errors: string[]): void {

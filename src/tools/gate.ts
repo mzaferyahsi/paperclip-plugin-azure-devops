@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { allowEnvironment, allowPipeline, allowSecureFile, requirePlatformAdmin, variableGroupOf } from '../platform-admin.ts';
 import { APPROVAL_CHECK_TYPE } from '../ado/api.ts';
 import { AdoError } from '../ado/client.ts';
-import { isStuckReviewerEvaluation } from '../ado/model.ts';
+import { isStuckReviewerEvaluation, type PrSnapshot } from '../ado/model.ts';
 import { VARIABLE_NAME, type ProjectConfig } from '../config.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
@@ -14,6 +14,7 @@ import type { Service } from '../service.ts';
 import { audit, identityId, requireRepo, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
 import { prView } from './read.ts';
+import { applyStandingAction, proposeStanding } from '../standing/engine.ts';
 
 type A = Record<string, unknown>;
 const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? Math.trunc(v) : undefined);
@@ -37,6 +38,22 @@ export function policyQueueAction(args: Record<string, unknown>): string {
   const commit = String(args.commit ?? '').slice(0, 7);
   if (args.policy === 'reviewers') return `refresh the reviewers policy on ${target} at ${commit}: zero and restore the reviewer identity's own ${String(args.reviewerVote ?? '')} vote, then requeue the Minimum number of reviewers evaluation`;
   return `queue the Build policy on ${target} at ${commit}`;
+}
+
+/** ALRAA-3019: a reviewer evaluation whose context is not empty, i.e. the head shape (evaluatedSourceCommit = the current head). */
+const isHeadShape = (e: { context?: Record<string, unknown> }) => Object.keys(e.context ?? {}).length > 0;
+
+/** Everything that must still be true at the moment of completion, evaluated on the live snapshot (phase 1 and phase 2 alike; also the auto-complete readiness, ALRAA-3157). */
+export function completionProblems(snap: PrSnapshot, publishStatus: boolean, genre: string, name: string): string[] {
+  const problems: string[] = [];
+  if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
+  if (snap.isDraft) problems.push('it is a draft');
+  if (snap.mergeStatus !== 'succeeded') problems.push(`merge status is ${snap.mergeStatus}`);
+  const open = snap.policies.filter((p) => p.blocking && p.status !== 'approved');
+  if (open.length) problems.push(`blocking policies not approved: ${open.map((p) => `${neutralize(p.name.slice(0, 40))} (${p.status})`).join(', ')}`);
+  if (publishStatus && snap.reviewStatus !== 'succeeded') problems.push(`the ${genre}/${name} status is ${snap.reviewStatus}`);
+  if (snap.reviewers.some((r) => r.vote <= -5)) problems.push('a reviewer has requested changes or rejected');
+  return problems;
 }
 
 export function makeGatedTools(svc: Service, agentName: (companyId: string, agentId: string) => Promise<string> = async () => 'an agent') {
@@ -321,19 +338,6 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     return { stored: row.args_redacted, a: { actionId: id } };
   }
 
-  /** Everything that must still be true at the moment of completion, evaluated on the live snapshot (phase 1 and phase 2 alike). */
-  function completionProblems(snap: Awaited<ReturnType<typeof svc.syncPr>>['snap'], publishStatus: boolean, genre: string, name: string): string[] {
-    const problems: string[] = [];
-    if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
-    if (snap.isDraft) problems.push('it is a draft');
-    if (snap.mergeStatus !== 'succeeded') problems.push(`merge status is ${snap.mergeStatus}`);
-    const open = snap.policies.filter((p) => p.blocking && p.status !== 'approved');
-    if (open.length) problems.push(`blocking policies not approved: ${open.map((p) => `${neutralize(p.name.slice(0, 40))} (${p.status})`).join(', ')}`);
-    if (publishStatus && snap.reviewStatus !== 'succeeded') problems.push(`the ${genre}/${name} status is ${snap.reviewStatus}`);
-    if (snap.reviewers.some((r) => r.vote <= -5)) problems.push('a reviewer has requested changes or rejected');
-    return problems;
-  }
-
   async function prComplete(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
     const cfg = await svc.cfg(run.companyId);
@@ -401,6 +405,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   async function pipelineRun(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
+    // A standing action (ALRAA-3117) is applied by the engine: its own checks, its own lease, and the outcome recorded on the ledger.
+    const standingId = str(a.actionId);
+    if (standingId && (await load(run, standingId))?.gate_mode === 'standing_policy') return applyStandingAction(svc, host, run, standingId);
     const cfg = await svc.cfg(run.companyId);
     // Phase 2 takes project, pipeline, branch and parameters from the approved proposal only.
     const project = svc.projectOf(cfg, str(stored?.projectId ?? a.project));
@@ -419,6 +426,15 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const done = await start();
       await audit(svc, host, run, 'ado_pipeline_run_create', { pipelineId, branch, projectId: project.projectId }, 'applied');
       return { content: done.summary, data: done.data };
+    }
+    // Standing approval (ALRAA-3117): a scoped run of 140 or 138 on main can be approved without an approver card; the engine applies it. Off unless
+    // configured; any refusal falls through to the approval route below, unchanged.
+    if (!str(a.actionId)) {
+      const approverIds = [...cfg.approval.approverAgentIds, ...cfg.platformAdmin.deployApproval.approverAgentIds];
+      const given = str(a.issueId);
+      const issue = await svc.issueForRun(run.companyId, run.agentId, given, run.runId).catch(() => null);
+      const standing = await proposeStanding(svc, host, run, { projectId: project.projectId, projectName: project.name, pipelineId, branch, commit: commit ?? undefined, parameters: a.parameters, initiatorIsApprover: approverIds.some((x) => lc(x) === lc(run.agentId)), issue: issue ? { id: issue.id, assigneeAgentId: issue.assigneeAgentId, status: issue.status } : null });
+      if (standing) return standing;
     }
     const approved = { projectId: project.projectId, pipelineId, branch, parameters: params ?? null, commit: commit ?? null };
     return twoPhase(run, 'ado_pipeline_run_create', str(a.actionId), {
@@ -469,8 +485,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     const readNow = async () => {
       const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, repo, prId);
       const evals = await svc.api(run.companyId, cfg, 'author').policyEvaluations(project.name, project.projectId, prId);
-      // Reviewers: only the stuck state the refresh is for (queued, empty context), the same predicate the automatic path uses. Other states get no write.
-      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && (kind === 'build' ? e.configuration?.type?.displayName === typeName : isStuckReviewerEvaluation(e)));
+      // Reviewers: only the stuck state the refresh is for (queued, empty context, or exactly the current head as evaluatedSourceCommit, ALRAA-3019), the same predicate the automatic path uses. Other states get no write.
+      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && (kind === 'build' ? e.configuration?.type?.displayName === typeName : isStuckReviewerEvaluation(e, snap.lastMergeSourceCommit)));
       return { snap, builds };
     };
     const live = async () => {
@@ -478,19 +494,29 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const problems: string[] = [];
       if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
       if (snap.isDraft) problems.push('it is a draft');
-      if (!builds.length) problems.push(kind === 'build' ? 'it has no enabled Build policy' : 'it has no queued Minimum number of reviewers evaluation without context (nothing is stuck)');
+      if (!builds.length) problems.push(kind === 'build' ? 'it has no enabled Build policy' : 'it has no queued Minimum number of reviewers evaluation without context, or showing the current head as its only context (nothing is stuck)');
+      // ALRAA-3019: the queued reviewer evaluations that show the current head as their only context (the head shape).
+      const headShape = kind === 'reviewers' ? builds.filter(isHeadShape) : [];
       // Reviewers: the refresh moves the reviewer identity's own vote, so that vote (5 or 10, on this head) is the precondition and part of the hash.
       let ownVote: number | null = null;
+      let me = '';
       if (kind === 'reviewers') {
-        let me = '';
         try { me = (await svc.api(run.companyId, cfg, 'reviewer').connectionData()).authenticatedUser?.id ?? ''; } catch { /* reported below */ }
         const mine = me ? snap.reviewers.find((r) => (r.id ?? '').toLowerCase() === me.toLowerCase()) : undefined;
         if (!me) problems.push('the reviewer identity could not be read');
         else if (mine && (mine.vote === 5 || mine.vote === 10)) ownVote = mine.vote;
         else problems.push(`the reviewer identity has no 5 or 10 vote on this pull request, so there is nothing to refresh: a reviewer must vote 5 or 10 first${mine ? ` (its vote is ${mine.vote})` : ''}`);
+        // A head-shape evaluation is refreshed only when the reviewer identity did not push the source branch last (fail closed).
+        if (me && headShape.length) {
+          const pusher = await svc.headPusherId(svc.api(run.companyId, cfg, 'reviewer'), project, snap);
+          if (!pusher) problems.push('the pusher of this head could not be shown (unknown, or a fork pull request), so the queued evaluation on this head is not refreshed');
+          else if (pusher.toLowerCase() === me.toLowerCase()) problems.push('the reviewer identity is the last pusher of this head, so the queued evaluation on this head is not refreshed');
+        }
       }
-      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), ...(kind === 'build' ? {} : { policy: kind, reviewerVote: ownVote }) });
-      return { snap, builds, problems, hash, ownVote };
+      // The head-shape ids enter the hash only when there are some, so the hash of the empty-context shape is unchanged.
+      const headIds = headShape.map((e) => e.evaluationId).sort();
+      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), ...(kind === 'build' ? {} : { policy: kind, reviewerVote: ownVote }), ...(headIds.length ? { onHead: headIds } : {}) });
+      return { snap, builds, problems, hash, ownVote, reviewerId: me };
     };
     return twoPhase(run, 'ado_pr_policy_queue_apply', str(a.actionId), {
       agentDecides: true,
@@ -532,6 +558,8 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         // on this head, then requeue it. Stops at the first refresh that did not succeed, so nothing is requeued on a state the refresh could not confirm.
         // A requeue that fails after a confirmed restore is reported with the earlier effects; it is not thrown away.
         const commit = l.snap.lastMergeSourceCommit;
+        // The approved shape of each evaluation (the hash above covers the ids and the head-shape ids, so this is the shape the approver saw).
+        const approvedHeadShape = new Set(l.builds.filter(isHeadShape).map((b) => b.evaluationId));
         let refreshed = 0;
         for (const e of l.builds) {
           let now: Awaited<ReturnType<typeof readNow>>;
@@ -548,7 +576,25 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
           if (now.snap.lastMergeSourceCommit !== commit) {
             return { summary: `Reviewers policy NOT refreshed on ${l.snap.repoName} !${prId}: the head changed during the action. ${refreshed ? 'Earlier evaluations in this action were refreshed and requeued.' : 'Nothing was requeued.'}`, error: 'state_changed', data: { prId, commit, reviewerVote: approvedVote, refresh: 'skipped:state_changed', evaluations: out } };
           }
-          if (!now.builds.some((b) => b.evaluationId === e.evaluationId)) { out.push({ evaluationId: e.evaluationId!, before: e.status ?? null, after: null, refresh: 'skipped:no_longer_stuck' }); continue; }
+          const fresh = now.builds.find((b) => b.evaluationId === e.evaluationId);
+          if (!fresh) { out.push({ evaluationId: e.evaluationId!, before: e.status ?? null, after: null, refresh: 'skipped:no_longer_stuck' }); continue; }
+          // ALRAA-3019 review: the context shape must still be the approved one. An empty context stays empty; a head shape stays a head shape. A change is not written.
+          if (isHeadShape(fresh) !== approvedHeadShape.has(e.evaluationId!)) {
+            return {
+              summary: `Reviewers policy NOT refreshed on ${l.snap.repoName} !${prId}: the context of evaluation ${e.evaluationId} changed after approval. Nothing was written for it. ${refreshed ? 'Earlier evaluations in this action were refreshed and requeued.' : 'Nothing was requeued.'}`,
+              error: 'state_changed', data: { prId, commit, reviewerVote: approvedVote, refresh: 'skipped:state_changed', evaluations: out },
+            };
+          }
+          // A head-shape evaluation is refreshed only when this final read shows the head was pushed by someone other than the reviewer identity (fail closed).
+          if (isHeadShape(fresh)) {
+            const pusher = await svc.headPusherId(svc.api(run.companyId, cfg, 'reviewer'), project, now.snap);
+            if (!pusher || pusher.toLowerCase() === l.reviewerId.toLowerCase()) {
+              return {
+                summary: `Reviewers policy NOT refreshed on ${l.snap.repoName} !${prId}: ${pusher ? 'the reviewer identity is the last pusher of this head' : 'the pusher of this head could not be shown'}. Nothing was written for evaluation ${e.evaluationId}. ${refreshed ? 'Earlier evaluations in this action were refreshed and requeued.' : 'Nothing was requeued.'}`,
+                error: 'not_ready', data: { prId, commit, reviewerVote: approvedVote, refresh: 'skipped:not_ready', evaluations: out },
+              };
+            }
+          }
           const r = await svc.refreshOwnReviewerVote(run.companyId, cfg, project, now.snap, e.evaluationId!, approvedVote);
           if (r.result !== 'refreshed') {
             const why = r.result === 'skipped'

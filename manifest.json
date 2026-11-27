@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.17.5",
+  "version": "0.17.6",
   "minimumHostVersion": "2026.1012.0",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",
@@ -663,6 +663,122 @@
     }
   },
   "tools": [
+    {
+      "name": "ado_standing_policy_get",
+      "displayName": "Standing approval policy",
+      "description": "Read-only. The standing approval policy for KippiOwl staging: whether it is on, its latest revision and state, its scope and validity window, and the recent matches and refusals with their codes. No secrets.",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+      }
+    },
+    {
+      "name": "ado_pr_autocomplete_arm_apply",
+      "displayName": "Arm auto-complete for a pull request",
+      "description": "Arm ONE completion for the current head of one pull request. Scope, exactly: organization alroze, project alroze-technologies, repository KippiOwl, target refs/heads/main, source branch of the same repository. Anything else is refused, and nothing is sent to Azure DevOps. Only the pull request's recorded author agent (if listed for auto-complete) or an operator may arm; the issue must be yours, in progress or in review. Never completes inline: the plugin completes on a later check only if every gate holds on that exact head (blocking policies approved, security verdict on this head, no active threads, no hold). The pull request must be linked to your issue (ado_link_create). A new push retires it. The completion goes only into refs/heads/main. The plugin re-reads the pull request's repository, target and head as the last provider check, after its other guard checks and immediately before the request is sent, and refuses if any of them no longer holds. Azure DevOps does not lock the target between that read and the call (the Board accepted that interval). Only operators enable the route, in the plugin settings (platformAdmin.autoComplete.enabled, off by default).",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pull request id."
+          },
+          "repository": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Must be KippiOwl."
+          },
+          "project": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional. If given, must be alroze-technologies."
+          },
+          "issueId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 500
+          }
+        },
+        "required": [
+          "prId",
+          "repository"
+        ]
+      }
+    },
+    {
+      "name": "ado_pr_autocomplete_cancel_apply",
+      "displayName": "Hold auto-complete (cancel)",
+      "description": "The hold: cancel the armed auto-complete of one KippiOwl pull request into main (organization alroze, project alroze-technologies). Effective at once when it is still armed. If the completion is already being applied or is uncertain, the answer is too late and is audited: nothing can hold or reconcile an in-flight or uncertain completion; its readback decides. Allowed for operator, author, reviewer and approver agents.",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pull request id."
+          },
+          "repository": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Must be KippiOwl."
+          },
+          "project": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 300
+          }
+        },
+        "required": [
+          "prId",
+          "repository",
+          "reason"
+        ]
+      }
+    },
+    {
+      "name": "ado_pr_autocomplete_get",
+      "displayName": "Auto-complete state",
+      "description": "Read-only. The newest auto-complete request of one KippiOwl pull request into main (organization alroze, project alroze-technologies): state, armed head, expiry, the last evaluation of every gate and the merge commit when applied. Operator, author and reviewer agents only.",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Pull request id."
+          },
+          "repository": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "Must be KippiOwl."
+          },
+          "project": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "prId",
+          "repository"
+        ]
+      }
+    },
     {
       "name": "ado_release_bundle_create",
       "displayName": "Propose a staging release bundle",

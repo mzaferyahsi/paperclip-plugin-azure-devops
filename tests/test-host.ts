@@ -57,6 +57,8 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/004_release_verdict.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/005_env_approval_status.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/006_release_bundle.sql', import.meta.url), 'utf8'));
+  for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/007_standing_policy.sql', import.meta.url), 'utf8'));
+  for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/008_autocomplete.sql', import.meta.url), 'utf8'));
   const now = { t: Date.parse('2026-10-25T10:00:00Z') };
   const issues = new Map<string, TestIssue>();
   const interactions = new Map<string, InteractionState & { issueId: string; prompt: string }>();
