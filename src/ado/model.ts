@@ -51,13 +51,18 @@ export function prWebUrl(org: string, hostForm: string, projectName: string, rep
   return `${base}/${e(projectName)}/_git/${e(repoName)}/pullrequest/${prId}`;
 }
 
+/** A "Minimum number of reviewers" evaluation that is queued with an empty context: the one state the reviewer refresh is for. Shared by the snapshot and the manual refresh. */
+export function isStuckReviewerEvaluation(e: AdoPolicyEvaluation): boolean {
+  return e.configuration?.type?.displayName === 'Minimum number of reviewers' && (e.status ?? 'queued') === 'queued' && Object.keys(e.context ?? {}).length === 0;
+}
+
 export function toPrSnapshot(org: string, hostForm: string, pr: AdoPullRequest, iterationCount: number, evals: AdoPolicyEvaluation[], reviewStatus: PrSnapshot['reviewStatus'] = 'none'): PrSnapshot {
   const project = pr.repository?.project ?? {};
   const policies: PolicyBrief[] = evals
     .filter((e) => e.status !== 'notApplicable' && e.configuration?.isEnabled !== false)
     .map((e) => ({ name: e.configuration?.type?.displayName ?? 'policy', status: e.status ?? 'queued', blocking: e.configuration?.isBlocking !== false,
       ...(e.evaluationId ? { evaluationId: e.evaluationId } : {}), ...(e.configuration?.type?.displayName === 'Build' && (e.status ?? 'queued') === 'queued' && !e.context?.buildId ? { noBuild: true } : {}),
-      ...(e.configuration?.type?.displayName === 'Minimum number of reviewers' && (e.status ?? 'queued') === 'queued' && Object.keys(e.context ?? {}).length === 0 ? { reviewerQueued: true } : {}) }));
+      ...(isStuckReviewerEvaluation(e) ? { reviewerQueued: true } : {}) }));
   return {
     org, projectId: project.id ?? '', projectName: project.name ?? '', repoId: pr.repository?.id ?? '', repoName: pr.repository?.name ?? '', prId: pr.pullRequestId,
     url: prWebUrl(org, hostForm, project.name ?? '', pr.repository?.name ?? '', pr.pullRequestId),

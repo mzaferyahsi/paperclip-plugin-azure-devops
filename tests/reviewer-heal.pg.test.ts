@@ -330,3 +330,75 @@ ok('a reviewer entry that is present with an explicit 0 is restored; a missing e
   assert.deepEqual(votesWritten(667), [0, 10], 'the present zero entry is the precondition for the restore');
   assert.equal(voteOf(667), 10);
 });
+
+// ALRAA-2987 (review round 2): the 8 minutes are measured from the first look that saw the policy stuck, not from the previous look.
+// syncPr runs on every read, so a gap-based rule never fires on a pull request that is read often.
+ok('a stuck reviewer policy read every 2 minutes is refreshed once, at the first look 8 minutes after it was first seen', async () => {
+  resetSleep(); hourAligned();
+  add(670, bot(10), [stuck()]);
+  const seen: number[] = [];
+  for (let i = 0; i < 6; i++) { if (i > 0) h!.now.t += 2 * MIN; await look(670); seen.push(votesWritten(670).length); }
+  assert.deepEqual(seen, [0, 0, 0, 0, 2, 2], 'the refresh lands on the look 8 minutes after the first look (0, 2, 4, 6, 8, 10 minutes)');
+  assert.deepEqual(votesWritten(670), [0, 10]);
+  assert.equal(policyWrites(670), 0);
+  assert.equal(count('ado.policy.reviewer_refresh_sent'), 1);
+});
+
+ok('a new head starts its own 8 minutes: nothing is refreshed until 8 minutes after the first stuck look on that head', async () => {
+  resetSleep(); hourAligned();
+  add(651, bot(10), [stuck()]);
+  await look(651); h!.now.t += 2 * MIN; await look(651); h!.now.t += 2 * MIN; await look(651);
+  fake.prs.get(651)!.lastMergeSourceCommit = { commitId: 'c'.repeat(40) };
+  h!.now.t += 2 * MIN; await look(651); // first look on the new head
+  h!.now.t += 6 * MIN; await look(651); // 6 minutes after it
+  assert.deepEqual(votesWritten(651), [], 'not yet: only 6 minutes since the first look on the new head');
+  h!.now.t += 2 * MIN; await look(651); // 8 minutes
+  assert.deepEqual(votesWritten(651), [0, 10]);
+});
+
+ok('a policy that clears and is stuck again on the same head starts a new 8 minutes', async () => {
+  resetSleep(); hourAligned();
+  add(652, bot(10), [stuck()]);
+  await look(652); h!.now.t += 2 * MIN; await look(652); h!.now.t += 2 * MIN; await look(652); // stuck since the first look
+  fake.evaluations.set(652, [{ evaluationId: 'ev-652-0', ...stuck({ status: 'approved' }) }] as any);
+  h!.now.t += 2 * MIN; await look(652); // cleared: its first-seen record is forgotten
+  fake.evaluations.set(652, [{ evaluationId: 'ev-652-0', ...stuck() }] as any);
+  h!.now.t += 2 * MIN; await look(652); // stuck again: a new first look
+  h!.now.t += 6 * MIN; await look(652); // 6 minutes after the new first look
+  assert.deepEqual(votesWritten(652), [], 'no refresh 6 minutes after the policy was stuck again');
+  h!.now.t += 2 * MIN; await look(652); // 8 minutes
+  assert.deepEqual(votesWritten(652), [0, 10]);
+});
+
+/**
+ * ALRAA-2987 review round 3: a look writes its first-seen record and then its save fails, so the stored pull request row never shows the policy stuck.
+ * The next look that shows the policy cleared (or missing) must forget that record, so a recurrence on the same head waits the full 8 minutes again.
+ */
+const interruptedSaveThen = async (pr: number, clear: unknown[]) => {
+  resetSleep(); hourAligned();
+  add(pr, bot(10), [stuck()]);
+  const realUpsert = svc.store.upsertPr.bind(svc.store);
+  svc.store.upsertPr = async () => { throw new Error('injected save failure'); };
+  try { await assert.rejects(look(pr), /injected save failure/); } finally { svc.store.upsertPr = realUpsert; } // stuck seen at t0; record written; nothing saved
+  h!.now.t += 2 * MIN; fake.evaluations.set(pr, clear as any); await look(pr); // cleared or missing: the record goes, even with no saved row to show it
+  h!.now.t += 2 * MIN; fake.evaluations.set(pr, [{ evaluationId: `ev-${pr}-0`, ...stuck() }] as any); await look(pr); // stuck again on the same head: a new first look (t0+4)
+  h!.now.t += 6 * MIN; await look(pr); // 10 minutes after t0, but 6 after the new first look: a record that survived would refresh here
+  assert.deepEqual(votesWritten(pr), [], 'no refresh 6 minutes after the policy was stuck again');
+  h!.now.t += 2 * MIN; await look(pr); // 8 minutes after the new first look
+  assert.deepEqual(votesWritten(pr), [0, 10]);
+};
+ok('an interrupted save does not leave a first-seen record: a policy seen cleared afterwards restarts the 8 minutes when it is stuck again', async () => {
+  await interruptedSaveThen(681, [{ evaluationId: 'ev-681-0', ...stuck({ status: 'approved' }) }]);
+});
+ok('an interrupted save does not leave a first-seen record: a policy missing from the next look restarts the 8 minutes when it is stuck again', async () => {
+  await interruptedSaveThen(682, []);
+});
+
+ok('a Build policy with no build is requeued once, 8 minutes after the first look that saw it, however often it is read', async () => {
+  hourAligned();
+  add(653, bot(10), [{ status: 'queued', configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Build' } } }]);
+  const seen: number[] = [];
+  for (let i = 0; i < 6; i++) { if (i > 0) h!.now.t += 2 * MIN; await look(653); seen.push(policyWrites(653)); }
+  assert.deepEqual(seen, [0, 0, 0, 0, 1, 1], 'one requeue, at the look 8 minutes after the first look');
+  assert.deepEqual(votesWritten(653), [], 'a Build policy never changes a vote');
+});

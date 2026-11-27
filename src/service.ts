@@ -15,6 +15,11 @@ import { prsForBuild, Store, type LinkRow, type PrRow } from './store.ts';
 type OwnVote = { current: boolean; vote: number | null };
 /** Outcome of one writeOwnVote. `uncertain`: a write was sent and its effect is not known (a failed zeroing that reads 0, or a failed write that could not be read back). */
 type OwnWrite = { result: 'written' } | { result: 'skipped'; reason: 'head_changed' | 'vote_changed' | 'removed' } | { result: 'failed'; error: string; uncertain: boolean };
+/** Outcome of one refresh of the reviewer identity's own vote. `skipped`: nothing was written. `failed` with `uncertain`: the vote may be left at 0 and must be checked by hand. */
+export type ReviewerRefresh = { result: 'refreshed' } | { result: 'skipped'; reason: 'head_changed' | 'vote_changed' | 'removed' | 'not_positive' } | { result: 'failed'; error: string; uncertain: boolean };
+
+/** How long a policy must stay stuck, measured from the first look that saw it, before the automatic heal may act. */
+const STUCK_MS = 8 * 60_000;
 
 export class ConfigError extends Error { code = 'not_configured'; }
 /** The object exists but lies outside the repositories or projects selected in the settings. Never persisted, never acted on. */
@@ -138,14 +143,13 @@ export class Service {
 
   /**
    * A Build policy can sit "queued" with no build on the head (its pipeline was disabled when the pull request opened, or the queue event was lost),
-   * and then nothing merges. When the same head still shows that on the next look, at least 8 minutes later, ask Azure DevOps to evaluate it again.
-   * That only queues the policy's own validation build on the unchanged head, so reviews stay valid. At most once per policy, head and hour.
+   * and then nothing merges. When the same head still shows that 8 minutes after the first look that saw it (see stuckClock), ask Azure DevOps to
+   * evaluate it again. That only queues the policy's own validation build on the unchanged head, so reviews stay valid. At most once per policy, head and hour.
    */
-  private async healStuckBuildPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, prev: PrRow | null): Promise<void> {
-    if (snap.status !== 'active' || snap.isDraft || !prev || prev.lastMergeSourceCommit !== snap.lastMergeSourceCommit) return;
-    if (this.host.now() - new Date(prev.fetchedAt).getTime() < 8 * 60_000) return;
+  private async healStuckBuildPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot): Promise<void> {
+    const due = await this.stuckClock(companyId, 'buildstuck', snap, (p) => p.noBuild === true && p.blocking);
     for (const p of snap.policies) {
-      if (!p.noBuild || !p.blocking || !p.evaluationId || !prev.policies.some((x) => x.evaluationId === p.evaluationId && x.noBuild)) continue;
+      if (!p.evaluationId || !due.includes(p.evaluationId)) continue;
       const key = `policyheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
       if (!(await this.store.once(companyId, key, new Date(this.host.now()).toISOString()))) continue;
       try { await this.read(companyId, cfg, (api) => api.requeuePolicyEvaluation(project.projectId, p.evaluationId!)); this.host.log.info('requeued a build policy that had no build', { pr: snap.prId, repo: snap.repoName }); this.host.metric('ado.policy.requeued', 1, { company: companyId }); }
@@ -157,7 +161,7 @@ export class Service {
    * After a push, a "Minimum number of reviewers" policy can stay queued with an empty context although the reviewer identity already voted.
    * The board's refresh-reviewer-vote action clears it by hand: zero the vote, wait, restore it. This does the same by itself, with its safeguards:
    * - Only the reviewer identity's own positive vote (5 or 10) is touched. The identity comes from its own connectionData on each eligible sync.
-   * - Same guards as healStuckBuildPolicies: active, not draft, the same head on the previous look, at least 8 minutes later, the stuck state on both looks.
+   * - Same clock as healStuckBuildPolicies: active, not draft, the same head, stuck for at least 8 minutes measured from the first look that saw it (stuckClock).
    * - Once per policy, head and hour, taken before the first write.
    * - Every reviewer write goes through writeOwnVote: the pull request is read again before each attempt (same head, the identity's entry present,
    *   vote still the expected value), the PUT has transport retries off, and a failed PUT is read back before any retry. The restore needs a
@@ -167,11 +171,9 @@ export class Service {
    *   gives a reviewer PUT no precondition, so only changes that read differently (a new vote, a new head, a removal) are detected and left alone.
    * - Recovery is counted only by a later policy read that shows the policy approved on the same head (countRecoveredReviewerPolicies).
    */
-  private async healStuckReviewerPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, prev: PrRow | null): Promise<void> {
-    if (snap.status !== 'active' || snap.isDraft || !prev || prev.lastMergeSourceCommit !== snap.lastMergeSourceCommit) return;
-    if (this.host.now() - new Date(prev.fetchedAt).getTime() < 8 * 60_000) return;
-    const stuck = snap.policies.filter((p) => p.reviewerQueued && p.blocking && p.evaluationId && prev.policies.some((x) => x.evaluationId === p.evaluationId && x.reviewerQueued));
-    if (stuck.length === 0) return;
+  private async healStuckReviewerPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot): Promise<void> {
+    const due = await this.stuckClock(companyId, 'reviewerstuck', snap, (p) => p.reviewerQueued === true && p.blocking);
+    if (due.length === 0) return;
     const api = this.api(companyId, cfg, 'reviewer');
     let botId: string;
     try { botId = (await api.connectionData()).authenticatedUser?.id ?? ''; }
@@ -179,30 +181,84 @@ export class Service {
     if (!botId) return;
     const mine = snap.reviewers.find((r) => (r.id ?? '').toLowerCase() === botId.toLowerCase());
     if (!mine || (mine.vote !== 5 && mine.vote !== 10)) return;
-    for (const p of stuck) {
+    const expectedVote: 5 | 10 = mine.vote === 10 ? 10 : 5;
+    for (const p of snap.policies) {
+      if (!p.evaluationId || !due.includes(p.evaluationId)) continue;
       const nowIso = new Date(this.host.now()).toISOString();
       const key = `reviewerheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
       if (!(await this.store.once(companyId, key, nowIso))) continue;
-      await this.refreshReviewerVote(companyId, cfg, project, snap, botId, p.evaluationId!);
+      await this.refreshReviewerVote(companyId, cfg, project, snap, botId, p.evaluationId, expectedVote);
     }
   }
 
-  /** One refresh of the reviewer identity's own vote: 0, wait, restore. Never writes another reviewer's vote. Failures are logged, not thrown. */
-  private async refreshReviewerVote(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, botId: string, evaluationId: string): Promise<void> {
+  /**
+   * The clock behind both heal kinds, measured from the first look that saw a policy stuck, not from the previous look. syncPr runs on every read,
+   * so the previous look may be seconds old: a gap-based rule would then never fire on a pull request that is read often.
+   * - `<kind>-first:<projectId>/<repoId>/<prId>:<evaluationId>:<head>` is recorded (store.once) on the first look that shows the evaluation stuck on that
+   *   head. The pull request and the head are in the key, so a new head starts its own clock and two pull requests never share one.
+   * - Clean-up comes from this look alone, never from the stored pull request row. Every record of this pull request that this look does not show stuck
+   *   on this head is forgotten first, before anything is saved: cleared, approved, removed from the list, head changed, the pull request is not active or
+   *   is a draft. So a record written by a sync whose save then failed is still removed by the next look that shows the policy clear or missing, and a
+   *   later recurrence on the same head starts a new 8 minutes. Resets can only delay a heal, never bring it early.
+   * - Records of a pull request that is never read again are pruned with the effect table (180 days, reconcile.ts).
+   * Returns the evaluation ids stuck on this head for at least STUCK_MS as of this look. The caller still applies its own guards.
+   */
+  private async stuckClock(companyId: string, kind: 'buildstuck' | 'reviewerstuck', snap: PrSnapshot, isStuck: (p: PrSnapshot['policies'][number]) => boolean): Promise<string[]> {
+    const head = snap.lastMergeSourceCommit;
+    const eligible = snap.status === 'active' && !snap.isDraft;
+    const stuckNow = eligible ? snap.policies.filter((p) => p.evaluationId && isStuck(p)).map((p) => p.evaluationId!) : [];
+    const keyOf = (evaluationId: string): string => `${kind}-first:${snap.projectId}/${snap.repoId}/${snap.prId}:${evaluationId}:${head}`;
+    await this.store.forgetPrefixExcept(companyId, `${kind}-first:${snap.projectId}/${snap.repoId}/${snap.prId}:`, stuckNow.map(keyOf));
+    const due: string[] = [];
+    const nowMs = this.host.now();
+    for (const id of stuckNow) {
+      const key = keyOf(id);
+      const at = await this.store.storedAt(companyId, key);
+      if (at === null) { await this.store.once(companyId, key, new Date(nowMs).toISOString()); continue; }
+      if (nowMs - new Date(at).getTime() >= STUCK_MS) due.push(id);
+    }
+    return due;
+  }
+
+  /**
+   * The manual refresh behind ado_pr_policy_queue_apply (kind reviewers): one zero, wait, restore of the reviewer identity's own vote on the head of
+   * `snap`. `expectedVote` is the exact 5 or 10 the approved action was bound to; the refresh writes only while the vote still reads that value and
+   * restores that value, never another positive vote. The caller requeues the evaluation afterwards. Same guards as the automatic path (writeOwnVote).
+   * Unlike the automatic path it does not use the once-per-hour heal key and does not wait for the stuck window. It never writes another reviewer's
+   * vote. Refusals and failures come back as the outcome; they are not thrown.
+   */
+  async refreshOwnReviewerVote(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, evaluationId: string, expectedVote: 5 | 10): Promise<ReviewerRefresh> {
+    let botId: string;
+    try { botId = (await this.api(companyId, cfg, 'reviewer').connectionData()).authenticatedUser?.id ?? ''; }
+    catch { return { result: 'failed', error: 'the reviewer identity could not be read', uncertain: false }; }
+    if (!botId) return { result: 'failed', error: 'the reviewer identity is unknown', uncertain: false };
+    return this.refreshReviewerVote(companyId, cfg, project, snap, botId, evaluationId, expectedVote);
+  }
+
+  /** One refresh of the reviewer identity's own vote: 0, wait, restore. Never writes another reviewer's vote. Failures are logged and returned, not thrown. */
+  private async refreshReviewerVote(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, botId: string, evaluationId: string, expectedVote: 5 | 10): Promise<ReviewerRefresh> {
     const api = this.api(companyId, cfg, 'reviewer');
     const pr = { pr: snap.prId, repo: snap.repoName };
     let before: OwnVote;
     try { before = await this.readOwnVote(api, project.projectId, snap, botId); }
-    catch (e) { this.host.log.warn('could not re-read a stuck reviewer policy before the refresh', { ...pr, error: String((e as Error)?.message ?? e).slice(0, 160) }); return; }
-    if (!before.current || (before.vote !== 5 && before.vote !== 10)) { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr }); return; }
-    const original = before.vote;
+    catch (e) {
+      const error = String((e as Error)?.message ?? e).slice(0, 160);
+      this.host.log.warn('could not re-read a stuck reviewer policy before the refresh', { ...pr, error });
+      return { result: 'failed', error, uncertain: false };
+    }
+    if (!before.current || before.vote !== expectedVote) {
+      const reason = !before.current ? 'head_changed' : before.vote === null ? 'removed' : (before.vote === 5 || before.vote === 10) ? 'vote_changed' : 'not_positive';
+      this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason });
+      return { result: 'skipped', reason };
+    }
+    const original = expectedVote;
     const zeroed = await this.writeOwnVote(api, project.projectId, snap, botId, 0, [original], false);
-    if (zeroed.result === 'skipped') { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return; }
+    if (zeroed.result === 'skipped') { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return { result: 'skipped', reason: zeroed.reason }; }
     if (zeroed.result === 'failed') {
       // Uncertain: the zeroing failed but the vote reads 0, which may be our write or a withdrawal. Nothing is restored over it.
       if (zeroed.uncertain) this.host.log.warn('the reviewer vote reads 0 after a failed refresh: the zeroing is not confirmed; the vote was NOT restored, check the reviewer vote by hand', { ...pr, vote: original, error: zeroed.error });
       else this.host.log.warn('could not refresh the reviewer vote on a stuck reviewer policy', { ...pr, error: zeroed.error });
-      return;
+      return { result: 'failed', error: zeroed.error, uncertain: zeroed.uncertain };
     }
     // The zeroing was accepted: record it, so a later read that shows the policy approved can be counted as a recovery.
     // Non-fatal: a failure here must not skip the restore below, because the vote must not stay at 0.
@@ -211,7 +267,7 @@ export class Service {
     this.host.metric('ado.policy.reviewer_refresh_sent', 1, { company: companyId });
     await (this.host.clientDeps?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(2000);
     const restored = await this.writeOwnVote(api, project.projectId, snap, botId, original, [0], true);
-    if (restored.result === 'written') { this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return; }
+    if (restored.result === 'written') { this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return { result: 'refreshed' }; }
     const why = restored.result === 'skipped'
       ? ({
         head_changed: 'the head changed; the vote stays 0 on the old head and needs a fresh review',
@@ -220,6 +276,7 @@ export class Service {
       } as const)[restored.reason]
       : 'the state could not be read or written; check the reviewer vote by hand';
     this.host.log.warn(`reviewer vote was NOT restored after a refresh: ${why}`, { ...pr, vote: original, outcome: restored.result === 'skipped' ? restored.reason : 'failed', error: restored.result === 'failed' ? restored.error : undefined });
+    return { result: 'failed', error: `the reviewer vote was NOT restored (${why})`, uncertain: true };
   }
 
   /** The pull request as Azure DevOps holds it now. `current`: active, not a draft and the same head. `vote`: the identity's own entry, null when it is not on the pull request. */
@@ -293,15 +350,25 @@ export class Service {
     if (!this.repoInScope(project, snap.repoName, snap.repoId)) throw new ScopeError('Repository is not in the configured scope');
     const prev = await this.store.getPr(companyId, snap.projectId, snap.repoId, prId);
     const nowIso = new Date(this.host.now()).toISOString();
-    await this.healStuckBuildPolicies(companyId, cfg, project, snap, prev);
+    await this.healStuckBuildPolicies(companyId, cfg, project, snap);
     await this.countRecoveredReviewerPolicies(companyId, snap, prev);
-    await this.healStuckReviewerPolicies(companyId, cfg, project, snap, prev);
+    await this.healStuckReviewerPolicies(companyId, cfg, project, snap);
     await this.store.upsertPr(companyId, snap, { nowIso, changed: snapshotChanged(prev, snap), nextReconcileAt: this.nextReconcile(cfg, snap, prId) });
     await this.discoverLinks(companyId, cfg, snap);
     const links = await this.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));
     const events = deltaEvents(prev, snap);
     await this.applyEvents(companyId, cfg, snap, events, links, why);
     return { snap, prev, events, links };
+  }
+
+  /**
+   * The pull request as it is now, read only: nothing is persisted and no automatic heal runs. Manual checks (ado_pr_policy_queue_apply) use this,
+   * so that proposing, refusing or re-checking an action never writes a reviewer vote or a policy evaluation.
+   */
+  async snapshotReadOnly(companyId: string, cfg: Config, project: ProjectConfig, repo: string, prId: number): Promise<PrSnapshot> {
+    const snap = await this.loadPr(companyId, cfg, project, repo, prId);
+    if (!this.repoInScope(project, snap.repoName, snap.repoId)) throw new ScopeError('Repository is not in the configured scope');
+    return snap;
   }
 
   async discoverLinks(companyId: string, cfg: Config, snap: PrSnapshot): Promise<void> {

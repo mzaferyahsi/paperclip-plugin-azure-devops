@@ -406,6 +406,8 @@ ok('other gated tools keep "already applied" for a repeated completion proposal'
 ok("policy 'reviewers' re-evaluates only a pending reviewers evaluation, after approval", async () => {
   setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
   const { prId } = await readyPr('ENG-460', 'alice/eng-460-reviewers');
+  // The refresh moves the reviewer identity's own vote, so it must be 5 or 10 on this head before anything is queued (ALRAA-2987).
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
   const issue = addIssue(h!, 'ENG-461', { assigneeAgentId: OPERATOR_AGENT });
   const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
   const patches = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
@@ -423,6 +425,254 @@ ok("policy 'reviewers' re-evaluates only a pending reviewers evaluation, after a
   assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
   assert.equal(await settleApprovedActions(svc, run), 1);
   assert.equal(patches(), before + 1, 'only the reviewers evaluation was requeued, not the Build one');
+});
+
+// ALRAA-2987: policy 'reviewers' refreshes the reviewer identity's own vote (zero, restore on the same head), then requeues the evaluation.
+// Only the reviewer identity's vote is written; a refusal or a failure writes nothing more and never reads as applied.
+const REVIEWER_BOT = 'reviewer-bot';
+const revPolicy = (status: string) => ({ status, configuration: { isBlocking: true, isEnabled: true, type: { displayName: 'Minimum number of reviewers' } } });
+const reviewerWrites = (prId: number) => fake.calls.filter((c) => c.method === 'PUT' && c.path.includes(`/pullrequests/${prId}/reviewers/${REVIEWER_BOT}`));
+const requeues = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+
+ok("policy 'reviewers' refresh zeroes and restores the reviewer's own vote on the same head, then requeues the evaluation", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId } = await readyPr('ENG-470', 'alice/eng-470-refresh');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-471', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'refresh after the push' };
+  fake.evaluations.set(prId, [revPolicy('queued')]);
+  const putsBefore = reviewerWrites(prId).length; const patchesBefore = requeues();
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal(reviewerWrites(prId).length, putsBefore, 'nothing written by proposing');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.deepEqual(reviewerWrites(prId).slice(putsBefore).map((c) => (c.body as { vote: number }).vote), [0, 10], 'the own vote: zero, then restore to 10');
+  assert.equal(fake.prs.get(prId)!.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10);
+  assert.equal(requeues(), patchesBefore + 1, 'the reviewers evaluation was requeued once');
+  const order = fake.calls.map((c) => (c.method === 'PUT' && c.path.includes(`/reviewers/${REVIEWER_BOT}`)) ? 'vote' : (c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)) ? 'requeue' : '').filter(Boolean);
+  assert.deepEqual(order.slice(-3), ['vote', 'vote', 'requeue'], 'zero, restore, then requeue');
+});
+
+ok("policy 'reviewers' refresh is refused up front without a 5 or 10 vote of the reviewer identity, and writes nothing", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-472', 'alice/eng-472-novote');
+  const issue = addIssue(h!, 'ENG-473', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'no vote yet' };
+  fake.evaluations.set(prId, [revPolicy('queued')]);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  const absent = await run('ado_pr_policy_queue_apply', args, ctx3());
+  assert.equal(absent.error, 'not_ready', JSON.stringify(absent));
+  assert.match(String(absent.content), /a reviewer must vote 5 or 10 first/);
+  pr.reviewers.push({ id: REVIEWER_BOT, displayName: 'Paperclip Reviewer', vote: 0 });
+  const zero = await run('ado_pr_policy_queue_apply', args, ctx3());
+  assert.equal(zero.error, 'not_ready', JSON.stringify(zero));
+  assert.match(String(zero.content), /its vote is 0/);
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer vote written');
+  assert.equal(requeues(), patches0, 'nothing requeued');
+});
+
+ok("policy 'reviewers' refresh: a vote change after approval refuses the approved action, and writes nothing", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-474', 'alice/eng-474-changed');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-475', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'vote moved' };
+  fake.evaluations.set(prId, [revPolicy('queued')]);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote = 5;
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  const replay = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3());
+  assert.equal(replay.error, 'state_changed', JSON.stringify(replay));
+  assert.equal(reviewerWrites(prId).length, writes0, 'no vote written');
+  assert.equal(requeues(), patches0, 'nothing requeued');
+});
+
+ok("policy 'reviewers' refresh: a zeroing that fails is reported as failed, nothing is requeued, and the action is not recorded as applied", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-476', 'alice/eng-476-failed');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-477', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'zeroing fails' };
+  fake.evaluations.set(prId, [revPolicy('queued')]);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const patches0 = requeues();
+  fake.reviewerPutFailures = 2; // both attempts of the zeroing answer 500 without applying the vote
+  let res: Awaited<ReturnType<typeof run>>;
+  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.reviewerPutFailures = 0; }
+  assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
+  assert.match(String(res.content), /NOT refreshed/);
+  assert.match(String(res.content), /the reviewer vote may be 0 now|nothing was requeued|Nothing was requeued/i);
+  // The caller gets the structured outcome at the top level, not only the code and prose (ALRAA-2987 review 4).
+  assert.equal(data(res).refresh, 'failed'); assert.equal(data(res).status, 'failed'); assert.equal(data(res).actionId, first.actionId);
+  assert.deepEqual(data(res).evaluations, [], 'no earlier evaluation was requeued');
+  assert.equal(requeues(), patches0, 'nothing requeued');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10, 'the own vote is untouched');
+  assert.equal((await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())).error, 'action_failed', 'a failed refresh is not replayed as applied');
+});
+
+// ALRAA-2987 review round 3: a later read or refresh in the same action must not lose or misstate the earlier effects.
+/** Two queued, empty-context evaluations; approved. Returns the proposal and the operator's replay runner. */
+async function approvedTwoEvaluationRefresh(key: string, branch: string) {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr(key, branch);
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, `${key}-R`, { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'two evaluations' };
+  fake.evaluations.set(prId, [revPolicy('queued'), revPolicy('queued')]);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  return { prId, pr, ctx3, args, first };
+}
+
+ok("policy 'reviewers' refresh: a read that fails after an earlier evaluation was refreshed and requeued keeps that outcome in the failed result", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedTwoEvaluationRefresh('ENG-484', 'alice/eng-484-readfail');
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  let res: Awaited<ReturnType<typeof run>>;
+  // Every pull request read after this run's first requeue fails with a client error (not retried), so the second evaluation's read fails.
+  fake.extra = (method, path) => (method === 'GET' && /\/pullrequests\/\d+$/.test(path) && requeues() > patches0) ? { status: 400, body: { message: 'injected read failure' } } : undefined;
+  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; }
+  assert.equal(res.error, 'read_failed', JSON.stringify(res));
+  assert.equal(data(res).status, 'failed'); assert.equal(data(res).actionId, first.actionId);
+  assert.deepEqual(data(res).evaluations.map((x: { evaluationId: string; refresh?: string }) => [x.evaluationId, x.refresh]), [['e0', 'refreshed']], JSON.stringify(data(res).evaluations));
+  assert.equal(reviewerWrites(prId).length - writes0, 2, 'the zeroing and the restore for the first evaluation, and nothing for the second');
+  assert.equal(requeues() - patches0, 1, 'one requeue: the first evaluation');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10, 'the own vote is restored');
+  assert.match(String(res.content), /Earlier evaluations in this action were refreshed and requeued/);
+  assert.equal((await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3())).error, 'action_failed', 'a failed refresh is not replayed as applied');
+});
+
+ok("policy 'reviewers' refresh: an evaluation skipped before its turn is not reported as requeued when a later refresh fails", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedTwoEvaluationRefresh('ENG-485', 'alice/eng-485-skipped');
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  // The first evaluation clears after the check and before its turn. Its turn starts with a pull request read; the counter picks that read.
+  let pulls = 0;
+  fake.extra = (method, path) => {
+    if (method === 'GET' && /\/pullrequests\/\d+$/.test(path) && ++pulls === 3) fake.evaluations.set(prId, [{ ...revPolicy('approved'), evaluationId: 'e0' }, revPolicy('queued')] as never);
+    return undefined;
+  };
+  fake.reviewerPutFailures = 2; // the second evaluation's zeroing fails: no vote is written
+  let res: Awaited<ReturnType<typeof run>>;
+  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; fake.reviewerPutFailures = 0; }
+  assert.equal(res.error, 'refresh_failed', JSON.stringify(res));
+  assert.equal(requeues() - patches0, 0, 'nothing was requeued');
+  assert.equal(reviewerWrites(prId).length - writes0, 2, 'two zeroing attempts for the second evaluation, no restore needed: the vote reads 10 after the failed zeroing');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10);
+  assert.doesNotMatch(String(res.content), /Earlier evaluations in this action were refreshed and requeued/, 'a skipped entry is not a requeue');
+  assert.match(String(res.content), /Nothing was requeued/);
+  assert.ok(data(res).evaluations.every((x: { refresh?: string }) => x.refresh !== 'refreshed'), JSON.stringify(data(res).evaluations));
+});
+
+/** Approves a reviewers refresh for a 10 vote on a queued, empty-context evaluation; returns the proposal and a runner for the operator's replay. */
+async function approvedReviewerRefresh(key: string, branch: string, mode: Record<string, unknown> = {}) {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD], ...mode }));
+  const { prId, pr } = await readyPr(key, branch);
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, `${key}-R`, { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'approved refresh' };
+  fake.evaluations.set(prId, [revPolicy('queued')]);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  return { prId, pr, issue, ctx3, args, first };
+}
+
+/**
+ * Runs `change` at the n-th reviewer-identity read (connectionData). The reviewers replay reads it once in the recheck, once in execute and once
+ * in the service guard before any write, so n=1 lands after the recheck and n=2 between the approved read and the guard.
+ */
+function changeAtConnectionData(n: number, change: () => void) {
+  let seen = 0;
+  fake.extra = (method, path) => { if (method === 'GET' && path === '/_apis/connectionData' && ++seen === n) change(); return undefined; };
+}
+
+ok("policy 'reviewers' refresh: a head change after the approved read writes nothing and requeues nothing", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedReviewerRefresh('ENG-478', 'alice/eng-478-head');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  let res: Awaited<ReturnType<typeof run>>;
+  try { changeAtConnectionData(1, () => { pr.lastMergeSourceCommit = { commitId: 'b'.repeat(40) }; }); res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; }
+  assert.equal(res.error, 'state_changed', JSON.stringify(res));
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer vote written on the new head');
+  assert.equal(requeues(), patches0, 'nothing requeued');
+});
+
+ok("policy 'reviewers' refresh: a positive-to-positive vote change before the service guard is skipped, with no reviewer write and no requeue", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedReviewerRefresh('ENG-479', 'alice/eng-479-votechange');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  let res: Awaited<ReturnType<typeof run>>;
+  try { changeAtConnectionData(2, () => { pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote = 5; }); res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; }
+  assert.equal(res.error, 'refresh_skipped', JSON.stringify(res));
+  assert.equal(data(res).refresh, 'skipped:vote_changed', JSON.stringify(res.data));
+  assert.equal(data(res).status, 'failed'); assert.equal(data(res).reviewerVote, 10, 'the approved vote is reported');
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer PUT: the approved 10 is not the vote the reviewer now has');
+  assert.equal(requeues(), patches0, 'no policy PATCH');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 5, 'the reviewer vote is left as it was');
+});
+
+ok("policy 'reviewers' refresh: a head change before the service guard is skipped, with no reviewer write and no requeue", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedReviewerRefresh('ENG-483', 'alice/eng-483-headguard');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  let res: Awaited<ReturnType<typeof run>>;
+  // The third connectionData read is the service guard's own (after the per-evaluation re-read), so the head changes right before the guard.
+  try { changeAtConnectionData(3, () => { pr.lastMergeSourceCommit = { commitId: 'c'.repeat(40) }; }); res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; }
+  assert.equal(res.error, 'refresh_skipped', JSON.stringify(res));
+  assert.equal(data(res).refresh, 'skipped:head_changed', JSON.stringify(res.data));
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer PUT on the new head');
+  assert.equal(requeues(), patches0, 'no policy PATCH');
+});
+
+ok("policy 'reviewers' proposes only a queued Minimum number of reviewers evaluation without context; other states get no write", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId } = await readyPr('ENG-480', 'alice/eng-480-states');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-481', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'state check' };
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  const withContext = { ...revPolicy('queued'), context: { buildId: 42 } };
+  for (const evals of [[revPolicy('rejected')], [revPolicy('running')], [withContext]]) {
+    fake.evaluations.set(prId, evals as never);
+    const r = await run('ado_pr_policy_queue_apply', args, ctx3());
+    assert.equal(r.error, 'not_ready', JSON.stringify(evals));
+  }
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer PUT for a state that is not stuck');
+  assert.equal(requeues(), patches0, 'no policy PATCH for a state that is not stuck');
+});
+
+ok("policy 'reviewers' refresh: the approver read and the dual-control card name the reviewer refresh, its head and vote, not a build queue or a merge", async () => {
+  const { pr, issue, first } = await approvedReviewerRefresh('ENG-484', 'alice/eng-484-disclose', { mode: 'both' });
+  const read = await run('ado_pr_approval_get', { actionId: first.actionId }, ctx(CEO));
+  assert.equal(read.error, undefined);
+  assert.match(String(read.content), /refresh the reviewers policy/);
+  assert.doesNotMatch(String(read.content), /build policy queue/);
+  assert.equal((data(read).queue as Record<string, unknown>).policy, 'reviewers');
+  assert.equal((data(read).queue as Record<string, unknown>).reviewerVote, 10);
+  assert.match(String((data(read).queue as Record<string, unknown>).operation), /zero and restore the reviewer identity's own 10 vote/);
+  // Dual control: the approver's approval puts a card on the issue. The card names the same operation.
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const card = [...h!.interactions.values()].find((i) => i.issueId === issue.id && /Confirm:/.test(i.prompt));
+  assert.ok(card, 'a confirmation card was put on the issue');
+  assert.match(card!.prompt, /refresh the reviewers policy on widgets !\d+ at [0-9a-f]{7}/);
+  assert.doesNotMatch(card!.prompt, /merge/i);
+  assert.equal(pr.status, 'active');
 });
 
 ok('queueing a build policy is approved first, bound to the head commit, runs once, and a later attempt needs a new approval', async () => {
@@ -454,4 +704,100 @@ ok('queueing a build policy is approved first, bound to the head commit, runs on
   assert.notEqual(second.actionId, first.actionId);
   assert.equal(second.status, 'awaiting_approval');
   assert.equal(patches(), before + 1);
+});
+
+// ALRAA-2987 (review round 2): manual checks are read only, every pending evaluation is read again before its turn, and a requeue failure after a
+// confirmed restore keeps the record of what was done.
+const pair = (prId: number, secondStatus: string) => [{ evaluationId: `ev-${prId}-a`, ...revPolicy('queued') }, { evaluationId: `ev-${prId}-b`, ...revPolicy(secondStatus) }];
+const votesOf = (writes: Array<{ body?: unknown }>) => writes.map((c) => (c.body as { vote: number }).vote);
+
+ok("policy 'reviewers' proposal and re-check write nothing, even when the automatic heal of the same policy is due", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-494', 'alice/eng-494-readonly');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-495', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'read only' };
+  fake.evaluations.set(prId, [{ evaluationId: `ev-${prId}-m`, ...revPolicy('queued') }] as any);
+  // The automatic path's clock starts with a look 9 minutes before the manual proposal.
+  const cfgNow = await svc.cfg(COMPANY); const project = cfgNow.projects[0]!;
+  await svc.syncPr(COMPANY, cfgNow, project, 'widgets', prId, 'test');
+  h!.now.t += 9 * 60_000;
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal(reviewerWrites(prId).length, writes0, 'proposing wrote no reviewer vote');
+  assert.equal(requeues(), patches0, 'proposing requeued nothing');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote = 5; // refused: the vote moved after approval
+  const replay = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3());
+  assert.equal(replay.error, 'state_changed', JSON.stringify(replay));
+  assert.equal(reviewerWrites(prId).length, writes0, 'the refusal wrote no reviewer vote');
+  assert.equal(requeues(), patches0, 'the refusal requeued nothing');
+  // The automatic path is not switched off by this: on its own look it is still due and refreshes the vote it found.
+  await svc.syncPr(COMPANY, cfgNow, project, 'widgets', prId, 'test');
+  assert.deepEqual(votesOf(reviewerWrites(prId).slice(writes0)), [0, 5], 'only the automatic path writes, on its own look');
+});
+
+ok("policy 'reviewers' refresh: a second evaluation that clears during the first cycle is not refreshed or requeued", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-496', 'alice/eng-496-clears');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-497', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'two stuck evaluations' };
+  fake.evaluations.set(prId, pair(prId, 'queued') as any);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  // While the first cycle waits its 2 seconds, Azure DevOps clears the second evaluation.
+  const prevSleep = h!.host.clientDeps?.sleep;
+  h!.host.clientDeps = { ...h!.host.clientDeps, sleep: async () => { fake.evaluations.set(prId, pair(prId, 'approved') as any); } };
+  let res: Awaited<ReturnType<typeof run>>;
+  try { res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { h!.host.clientDeps = { ...h!.host.clientDeps, sleep: prevSleep }; }
+  assert.equal(res.error, undefined, JSON.stringify(res));
+  assert.equal(data(res).refresh, 'refreshed');
+  assert.deepEqual(data(res).evaluations.map((e: any) => [e.evaluationId, e.refresh]), [[`ev-${prId}-a`, 'refreshed'], [`ev-${prId}-b`, 'skipped:no_longer_stuck']]);
+  assert.deepEqual(votesOf(reviewerWrites(prId).slice(writes0)), [0, 10], 'one cycle only');
+  assert.equal(requeues(), patches0 + 1, 'only the first evaluation was requeued');
+  assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && c.path.includes(`ev-${prId}-b`)).length, 0, 'the cleared evaluation was not requeued');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10);
+});
+
+ok("policy 'reviewers' refresh: a requeue that fails after the vote was restored keeps the earlier effects and is recorded as failed", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId, pr } = await readyPr('ENG-498', 'alice/eng-498-requeue');
+  assert.equal((await review(prId, REVIEWER_AGENT, 10)).error, undefined);
+  const issue = addIssue(h!, 'ENG-499', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'requeue fails' };
+  fake.evaluations.set(prId, pair(prId, 'queued') as any);
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  fake.fail(new RegExp(`^PATCH .*policy/evaluations/ev-${prId}-b`), 400, 1);
+  const res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3());
+  assert.equal(res.error, 'requeue_failed', JSON.stringify(res));
+  assert.equal(data(res).status, 'failed');
+  assert.equal(data(res).refresh, 'refreshed', 'the confirmed refresh is kept');
+  assert.deepEqual(data(res).evaluations.map((e: any) => [e.evaluationId, e.refresh, e.requeue ?? null]), [[`ev-${prId}-a`, 'refreshed', null], [`ev-${prId}-b`, 'refreshed', 'failed']]);
+  assert.deepEqual(votesOf(reviewerWrites(prId).slice(writes0)), [0, 10, 0, 10], 'both cycles were confirmed and restored');
+  assert.equal(pr.reviewers.find((r) => r.id === REVIEWER_BOT)!.vote, 10, 'the vote is not left at 0');
+  assert.equal(requeues() - patches0, 2, 'one requeue succeeded, one failed');
+});
+
+ok("policy 'reviewers' refresh: a head change between the approved read and the first evaluation's turn stops the action as state_changed, nothing written", async () => {
+  const { prId, pr, ctx3, args, first } = await approvedReviewerRefresh('ENG-500', 'alice/eng-500-turn');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  const writes0 = reviewerWrites(prId).length; const patches0 = requeues();
+  let res: Awaited<ReturnType<typeof run>>;
+  // The second connectionData read is the execute-time snapshot; the change lands after it, so the re-read before the first turn sees it.
+  try { changeAtConnectionData(2, () => { pr.lastMergeSourceCommit = { commitId: 'd'.repeat(40) }; }); res = await run('ado_pr_policy_queue_apply', { ...args, actionId: first.actionId }, ctx3()); }
+  finally { fake.extra = null; }
+  assert.equal(res.error, 'state_changed', JSON.stringify(res));
+  assert.equal(data(res).status, 'failed');
+  assert.equal(reviewerWrites(prId).length, writes0, 'no reviewer vote written');
+  assert.equal(requeues(), patches0, 'nothing requeued');
 });

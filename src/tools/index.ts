@@ -1,7 +1,7 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
 import { audit, checkRunQuota, fail, finish, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
-import { makeGatedTools } from './gate.ts';
+import { makeGatedTools, policyQueueAction } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makePlatformTools } from './platform.ts';
 import { makeReadTools } from './read.ts';
@@ -72,7 +72,7 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
         if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});
         continue;
       }
-      const card = await gate.humanCard(row.company_id, row.issue_id, row.id, row.tool === 'ado_pr_policy_queue_apply' ? `Queue the build policy on ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`, 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
+      const card = await gate.humanCard(row.company_id, row.issue_id, row.id, row.tool === 'ado_pr_policy_queue_apply' ? `Decide: ${policyQueueAction(row.args_redacted)}? (no approver decided in time)` : row.tool === 'ado_pipeline_run_create' ? `Run pipeline ${String(row.args_redacted.pipelineId ?? '')} on ${String(row.args_redacted.branch ?? '')}? (no approver decided in time)` : `Approve ${String(row.args_redacted.repository ?? '')} !${String(row.args_redacted.prId ?? '')}? (no approver decided in time)`, 'The approvers did not decide in time, so the decision comes to the board. Check the details on this issue before approving.', 'Escalated to the board.');
       const r = await host.db.execute(`UPDATE ${NS}.action SET status='escalated', escalated_at=$3::timestamptz, interaction_id=$4::uuid WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id, new Date(host.now()).toISOString(), card]);
       if (r.rowCount) await host.issues.comment(row.company_id, row.issue_id, 'No approver decided in time. The decision was escalated to the board on this issue.').catch(() => {});
     } catch (e) { host.log.warn('escalation failed', { action: row.id, error: String((e as Error)?.message ?? e).slice(0, 200) }); }

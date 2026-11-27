@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.17.4",
+  "version": "0.17.5",
   "minimumHostVersion": "2026.1012.0",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",
@@ -1904,7 +1904,7 @@
     {
       "name": "ado_pr_policy_queue_apply",
       "displayName": "Queue build policy",
-      "description": "Queue the Build policy of a PR on its current head (the Queue button), for a manual-queue or stale policy. Always approved first (two phases, like ado_pipeline_run_create); give a reason. No actionId PROPOSES, bound to the head commit; with actionId it only CHECKS or REPLAYS. Changes no policy, vote or merge. With policy=reviewers it instead asks Azure DevOps to re-evaluate a Minimum number of reviewers policy that stays queued after the votes.",
+      "description": "Queue the Build policy of a PR on its current head (the Queue button), for a manual-queue or stale policy. Always approved first (two phases, like ado_pipeline_run_create); give a reason. No actionId PROPOSES, bound to the head commit; with actionId it only CHECKS or REPLAYS. Build: changes no policy, vote or merge. With policy=reviewers it zeroes and restores the reviewer identity's own 5 or 10 vote on the head (never another reviewer's; refused without it), then asks Azure DevOps to re-evaluate the Minimum number of reviewers policy that stays queued.",
       "parametersSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1929,7 +1929,7 @@
               "reviewers"
             ],
             "default": "build",
-            "description": "'reviewers' asks Azure DevOps to re-evaluate a pending Minimum number of reviewers policy that stays queued after the votes."
+            "description": "'reviewers' zeroes and restores the reviewer identity's own 5 or 10 vote on the head, then re-evaluates a pending Minimum number of reviewers policy that stays queued after the votes."
           },
           "reason": {
             "type": "string",

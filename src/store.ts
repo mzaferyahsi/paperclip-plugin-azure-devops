@@ -160,11 +160,20 @@ export class Store {
   async once(companyId: string, key: string, nowIso: string): Promise<boolean> {
     return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [companyId, key, nowIso])).rowCount > 0;
   }
+  /** The time (ISO) a key was recorded for the company, or null. Does not record anything. */
+  async storedAt(companyId: string, key: string): Promise<string | null> {
+    const r = await this.db.query<{ at: Date | string }>(`SELECT at FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key]);
+    return r[0] ? iso(r[0].at) : null;
+  }
   /** True when the key was already recorded for the company. Does not record it. */
   async seen(companyId: string, key: string): Promise<boolean> {
     return (await this.db.query<{ one: number }>(`SELECT 1 AS one FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key])).length > 0;
   }
   async forget(companyId: string, key: string): Promise<void> { await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [companyId, key]); }
+  /** Forgets every key that starts with `prefix` and is not in `keep`. One statement; an empty `keep` forgets all of them. */
+  async forgetPrefixExcept(companyId: string, prefix: string, keep: readonly string[]): Promise<void> {
+    await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND left(effect_key, length($2::text))=$2::text AND NOT (effect_key = ANY($3::text[]))`, [companyId, prefix, pgTextArray(keep)]);
+  }
 
   async audit(a: { id: string; companyId: string; at: string; agentId?: string | null; runId?: string | null; issueId?: string | null; action: string; target?: unknown; outcome: string; detail?: unknown }): Promise<void> {
     await this.db.execute(`INSERT INTO ${NS}.audit (id,company_id,at,actor_agent_id,run_id,issue_id,action,target,outcome,detail) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10::jsonb)`,

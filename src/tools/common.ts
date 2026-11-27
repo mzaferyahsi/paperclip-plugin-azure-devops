@@ -50,7 +50,16 @@ export function roleAllowed(cfg: Config, agentId: string, need: ToolRole): boole
 
 /** Shape a handler result for the gateway: stable error codes, no secret-shaped keys, host scanner proof, size capped. */
 export function finish(out: ToolOut): ToolOut {
-  if (out.error) return { error: out.error, content: out.content ? String(out.content).slice(0, 600) : undefined };
+  if (out.error) {
+    // A refused or partly done action still reports what it did (for example the evaluations already requeued): the bounded, sanitized data goes with the code.
+    const failed: ToolOut = { error: out.error, content: out.content ? String(out.content).slice(0, 600) : undefined };
+    if (out.data !== undefined) {
+      assertNoSecretShapedKeys(out.data);
+      const data = safeResult({ data: out.data }).data;
+      if (Buffer.byteLength(JSON.stringify(data), 'utf8') <= MAX_RESULT_BYTES) failed.data = data;
+    }
+    return failed;
+  }
   if (out.data !== undefined) assertNoSecretShapedKeys(out.data);
   let safe = safeResult(out);
   let size = Buffer.byteLength(JSON.stringify(safe), 'utf8');
