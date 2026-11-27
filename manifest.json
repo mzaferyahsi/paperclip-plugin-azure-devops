@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.17.0",
+  "version": "0.17.1",
   "minimumHostVersion": "2026.1012.0",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",

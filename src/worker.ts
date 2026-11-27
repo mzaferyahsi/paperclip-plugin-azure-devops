@@ -11,6 +11,7 @@ import { NS } from './namespace.ts';
 import { detect, resolve } from './provider.ts';
 import { drainInbox, housekeeping, reconcileCompany } from './reconcile.ts';
 import { ConfigError, Service } from './service.ts';
+import { ConfiguredCompanies } from './configured.ts';
 import { TOOLS } from './tools/catalog.ts';
 import { makeToolRunner, settleApprovedActions } from './tools/index.ts';
 import { wireOpencodeAgents } from './opencode.ts';
@@ -46,13 +47,8 @@ function createHost(ctx: PluginContext): Host {
         return cfg.organization.name ? cfg : null;
       } catch { return null; }
     },
-    async configuredCompanies() {
-      const out: string[] = [];
-      for (const c of await ctx.companies.list({ limit: 200 })) {
-        try { if (parseConfig(await ctx.config.get(c.id)).organization.name) out.push(c.id); } catch { /* no config for this company */ }
-      }
-      return out;
-    },
+    // Only companies delivered through onConfigChanged are read: the host refuses config.get for any other company, and each refusal was logged as an error.
+    configuredCompanies: () => configured.list((companyId) => ctx.config.get(companyId)),
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
       async findByIdentifier(companyId, key) {
@@ -94,6 +90,8 @@ function createHost(ctx: PluginContext): Host {
 interface Runtime { broker: GitBroker; ingress: WebhookIngress; svc: Service; host: Host; log: PluginContext['logger']; health: () => Promise<{ status: 'ok' | 'degraded' | 'error'; message?: string; details?: Record<string, unknown> }> }
 // Set in setup(); the definePlugin hooks below are declared outside it.
 let rt: Runtime | null = null;
+// Companies with a saved ADO config, kept current by onConfigChanged. Module-level so a config delivered before setup() is not lost.
+const configured = new ConfiguredCompanies();
 const need = (): Runtime => { if (!rt) throw new Error('plugin not ready'); return rt; };
 
 const plugin = definePlugin({
@@ -496,7 +494,12 @@ const plugin = definePlugin({
     return { status: 404, body: { error: 'not_found' } };
   },
 
-  async onConfigChanged() { rt?.ingress.invalidate(); },
+  async onConfigChanged(newConfig, context) {
+    const companyId = context?.companyId ?? null;
+    if (companyId) configured.note(companyId, newConfig);
+    else rt?.log.warn('configuration changed without a company scope; configured companies not updated');
+    rt?.ingress.invalidate();
+  },
 
   async onHealth() { return rt ? rt.health() : { status: 'ok' as const, message: 'starting' }; },
 

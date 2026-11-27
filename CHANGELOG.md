@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.1
+
+- The worker stops asking the host for configuration of companies that have none. Configured companies are now tracked from `onConfigChanged` (the host replays stored configs at startup and sends each save, with the company id), so `inbox-drain`, `reconcile` and health no longer call `config.get` for every company. This removes the `"config.get": company context is required` host errors (about 128 an hour). A refusal counts as "no config" when it is `company context is required` or `Missing or unknown invocation scope` (the scheduled-job scope); a company is skipped only after 3 refusals in a row. Any successful read resets the count, and a config change for the company re-includes it. Other read errors are a transient skip for that run and do not count. No new capability, permission or external service; Alroze Technologies keeps its reconcile and inbox drain.
+
 ## 0.17.0
 
 - Staging release bundle approval (ALRAA-1780 design v2, ALRAA-1785). New tools `ado_release_bundle_create` (gated, author-role proposers), `ado_release_bundle_get` (read) and `ado_release_bundle_revoke_apply` (write, narrowing only). One human-only card replaces the two pipeline-run cards for pipeline 140 (build) and 138 (deploy); the environment approval and the three attestations are unchanged.
