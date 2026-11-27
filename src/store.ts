@@ -160,6 +160,10 @@ export class Store {
   async once(companyId: string, key: string, nowIso: string): Promise<boolean> {
     return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [companyId, key, nowIso])).rowCount > 0;
   }
+  /** True when the key was already recorded for the company. Does not record it. */
+  async seen(companyId: string, key: string): Promise<boolean> {
+    return (await this.db.query<{ one: number }>(`SELECT 1 AS one FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key])).length > 0;
+  }
   async forget(companyId: string, key: string): Promise<void> { await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [companyId, key]); }
 
   async audit(a: { id: string; companyId: string; at: string; agentId?: string | null; runId?: string | null; issueId?: string | null; action: string; target?: unknown; outcome: string; detail?: unknown }): Promise<void> {

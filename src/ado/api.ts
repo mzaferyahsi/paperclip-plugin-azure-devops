@@ -142,8 +142,9 @@ export class AdoApi {
   async setThreadStatus(project: string, repo: string, prId: number, threadId: number, status: string) {
     await this.c.request('PATCH', `${git(repo)}/pullrequests/${prId}/threads/${threadId}`, { project, body: { status } });
   }
-  async putReviewer(project: string, repo: string, prId: number, reviewerId: string, vote: number) {
-    return (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote } })).data;
+  /** `noRetry`: the automatic heal sends one attempt per call and reconciles by a read; the board's manual action keeps the client's retries. */
+  async putReviewer(project: string, repo: string, prId: number, reviewerId: string, vote: number, opts: { noRetry?: boolean } = {}) {
+    return (await this.c.request<{ vote?: number }>('PUT', `${git(repo)}/pullrequests/${prId}/reviewers/${enc(reviewerId)}`, { project, body: { vote }, noRetry: opts.noRetry })).data;
   }
   async postStatus(project: string, repo: string, prId: number, s: { state: 'pending' | 'succeeded' | 'failed' | 'error' | 'notApplicable'; description: string; genre: string; name: string; targetUrl?: string; iterationId?: number }) {
     const body: Record<string, unknown> = { state: s.state, description: s.description.slice(0, 400), context: { name: s.name, genre: s.genre } };

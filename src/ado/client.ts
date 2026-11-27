@@ -105,15 +105,18 @@ export class AdoClient {
     }
   }
 
-  /** One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After. */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  /**
+   * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
+   * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
+   */
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
     const url = new URL(`${base}${opts.project ? '/' + encodeURIComponent(opts.project) : ''}/_apis/${path.replace(/^\/+/, '')}`);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
     if (!url.searchParams.has('api-version')) url.searchParams.set('api-version', opts.apiVersion ?? API);
-    const idempotent = method === 'GET' || method === 'PUT' || method === 'DELETE';
+    const retryable = (method === 'GET' || method === 'PUT' || method === 'DELETE') && opts.noRetry !== true;
     let attempt = 0;
     for (;;) {
       attempt++;
@@ -124,7 +127,7 @@ export class AdoClient {
       try {
         res = await this.deps.fetch(url.toString(), { method, headers, body: opts.body === undefined ? undefined : JSON.stringify(opts.body), redirect: 'manual' });
       } catch (e) {
-        if (idempotent && attempt <= 2) { await this.sleep(300 * attempt); continue; }
+        if (retryable && attempt <= 2) { await this.sleep(300 * attempt); continue; }
         throw new AdoError('ado_unavailable', 0, this.role === 'admin' ? 'admin: network request failed' : `network error: ${(e as Error).name}`);
       }
       this.gate.record(res.headers);
@@ -137,11 +140,11 @@ export class AdoClient {
       if (res.status === 429) {
         const ra = Number(res.headers.get('retry-after')) || 30;
         this.gate.park(ra);
-        if (idempotent && attempt <= 2 && ra <= 5) { await this.sleep(ra * 1000); continue; }
+        if (retryable && attempt <= 2 && ra <= 5) { await this.sleep(ra * 1000); continue; }
         throw new AdoError('ado_rate_limited', 429, 'Azure DevOps rate limit reached', ra);
       }
       if (res.status >= 500 || res.status === 408) {
-        if (idempotent && attempt <= 2) { await this.sleep(400 * attempt); continue; }
+        if (retryable && attempt <= 2) { await this.sleep(400 * attempt); continue; }
         throw new AdoError('ado_unavailable', res.status, `Azure DevOps returned HTTP ${res.status}`);
       }
       const text = await res.text();

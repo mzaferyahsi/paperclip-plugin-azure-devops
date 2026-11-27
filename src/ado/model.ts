@@ -15,7 +15,8 @@ export interface AdoPolicyEvaluation {
 export interface AdoBuild { id: number; status?: string; result?: string; sourceBranch?: string; sourceVersion?: string; reason?: string; finishTime?: string; definition?: { id?: number; name?: string }; _links?: { web?: { href?: string } }; project?: { id?: string; name?: string } }
 export interface AdoWorkItem { id: number; rev?: number; fields?: Record<string, unknown>; relations?: Array<{ rel?: string; url?: string; attributes?: Record<string, unknown> }>; url?: string }
 
-export interface PolicyBrief { name: string; status: string; blocking: boolean; evaluationId?: string; /** A Build policy that is queued but has no build on this head. */ noBuild?: boolean }
+export interface PolicyBrief { name: string; status: string; blocking: boolean; evaluationId?: string; /** A Build policy that is queued but has no build on this head. */ noBuild?: boolean;
+  /** A "Minimum number of reviewers" policy that is queued with an empty context (the vote is there, the policy did not re-evaluate). */ reviewerQueued?: boolean }
 export interface PrSnapshot {
   org: string; projectId: string; projectName: string; repoId: string; repoName: string; prId: number; url: string;
   title: string; status: string; mergeStatus: string; isDraft: boolean; sourceRef: string; targetRef: string;
@@ -55,7 +56,8 @@ export function toPrSnapshot(org: string, hostForm: string, pr: AdoPullRequest, 
   const policies: PolicyBrief[] = evals
     .filter((e) => e.status !== 'notApplicable' && e.configuration?.isEnabled !== false)
     .map((e) => ({ name: e.configuration?.type?.displayName ?? 'policy', status: e.status ?? 'queued', blocking: e.configuration?.isBlocking !== false,
-      ...(e.evaluationId ? { evaluationId: e.evaluationId } : {}), ...(e.configuration?.type?.displayName === 'Build' && (e.status ?? 'queued') === 'queued' && !e.context?.buildId ? { noBuild: true } : {}) }));
+      ...(e.evaluationId ? { evaluationId: e.evaluationId } : {}), ...(e.configuration?.type?.displayName === 'Build' && (e.status ?? 'queued') === 'queued' && !e.context?.buildId ? { noBuild: true } : {}),
+      ...(e.configuration?.type?.displayName === 'Minimum number of reviewers' && (e.status ?? 'queued') === 'queued' && Object.keys(e.context ?? {}).length === 0 ? { reviewerQueued: true } : {}) }));
   return {
     org, projectId: project.id ?? '', projectName: project.name ?? '', repoId: pr.repository?.id ?? '', repoName: pr.repository?.name ?? '', prId: pr.pullRequestId,
     url: prWebUrl(org, hostForm, project.name ?? '', pr.repository?.name ?? '', pr.pullRequestId),

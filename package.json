@@ -1,6 +1,6 @@
 {
   "name": "paperclip-plugin-azure-devops",
-  "version": "0.17.3",
+  "version": "0.17.4",
   "description": "Paperclip plugin: Azure DevOps pull requests, work items and builds as first-class citizens - link chips, live status, brokered agent tools, webhooks and a reconciler.",
   "license": "MIT",
   "repository": {

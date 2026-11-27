@@ -21,6 +21,12 @@ export class FakeAdo {
   builds = new Map<number, Record<string, unknown>>();
   approvals = new Map<string, Record<string, unknown>>();
   /** Test hooks: apply no decision although the PATCH answers 200; run code on every approvals GET (1-based count). */
+  /** Test hook: the next N reviewer PUTs answer 500 without applying the vote. */
+  reviewerPutFailures = 0;
+  /** Test hook: the next N reviewer PUTs apply the vote and then answer 500 (the write landed, the answer was lost). */
+  reviewerPutLostAnswers = 0;
+  /** Test hook: runs after a reviewer PUT was answered with a failure, before the caller reads back or retries (a concurrent change in that window). */
+  onReviewerPutFailed: (() => void) | null = null;
   patchNoop = false; onApprovalsGet: ((n: number) => void) | null = null; private approvalGets = 0;
   workItems = new Map<number, { id: number; rev: number; fields: Record<string, unknown>; relations?: unknown[] }>();
   files = new Map<string, string>();
@@ -170,9 +176,12 @@ export class FakeAdo {
       if ((g = /^threads\/(\d+)\/comments$/.exec(sub))) { const t = pr.threads.find((x) => x.id === Number(g![1])); if (!t) return send(404, { message: 'thread' }); const c = { id: t.comments.length + 1, content: (body as { content: string }).content }; t.comments.push(c); return send(200, c); }
       if ((g = /^threads\/(\d+)$/.exec(sub)) && req.method === 'PATCH') { const t = pr.threads.find((x) => x.id === Number(g![1])); if (!t) return send(404, { message: 'thread' }); t.status = (body as { status: string }).status; return send(200, t); }
       if ((g = /^reviewers\/(.+)$/.exec(sub)) && req.method === 'PUT') {
+        if (this.reviewerPutFailures > 0) { this.reviewerPutFailures--; this.onReviewerPutFailed?.(); return send(500, { message: 'injected reviewer failure' }); }
         const id = decodeURIComponent(g[1]!); if (id !== who) return send(403, { message: 'cannot vote for another identity' });
         if (pr.isDraft) return send(400, { message: 'draft' });
-        const r = pr.reviewers.find((x) => x.id === id) ?? (pr.reviewers.push({ id, displayName: id, vote: 0 }), pr.reviewers.at(-1)!); r.vote = (body as { vote: number }).vote; return send(200, r);
+        const r = pr.reviewers.find((x) => x.id === id) ?? (pr.reviewers.push({ id, displayName: id, vote: 0 }), pr.reviewers.at(-1)!); r.vote = (body as { vote: number }).vote;
+        if (this.reviewerPutLostAnswers > 0) { this.reviewerPutLostAnswers--; this.onReviewerPutFailed?.(); return send(500, { message: 'injected lost answer' }); }
+        return send(200, r);
       }
     }
     if ((g = /^(?:\/[^/]+)?\/_apis\/policy\/evaluations\/([^/]+)$/.exec(p)) && req.method === 'PATCH') return send(200, { evaluationId: g[1], status: 'queued' });

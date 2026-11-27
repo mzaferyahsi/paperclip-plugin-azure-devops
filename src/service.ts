@@ -11,6 +11,11 @@ import { issueKeyFromBranch, issueKeyFromTitle } from './links.ts';
 import { neutralize } from './sanitize.ts';
 import { prsForBuild, Store, type LinkRow, type PrRow } from './store.ts';
 
+/** The identity's own state on the pull request: `current` is active, not a draft and the same head; `vote` is null when its entry is absent. */
+type OwnVote = { current: boolean; vote: number | null };
+/** Outcome of one writeOwnVote. `uncertain`: a write was sent and its effect is not known (a failed zeroing that reads 0, or a failed write that could not be read back). */
+type OwnWrite = { result: 'written' } | { result: 'skipped'; reason: 'head_changed' | 'vote_changed' | 'removed' } | { result: 'failed'; error: string; uncertain: boolean };
+
 export class ConfigError extends Error { code = 'not_configured'; }
 /** The object exists but lies outside the repositories or projects selected in the settings. Never persisted, never acted on. */
 export class ScopeError extends Error { code = 'repo_not_in_scope'; }
@@ -148,6 +153,133 @@ export class Service {
     }
   }
 
+  /**
+   * After a push, a "Minimum number of reviewers" policy can stay queued with an empty context although the reviewer identity already voted.
+   * The board's refresh-reviewer-vote action clears it by hand: zero the vote, wait, restore it. This does the same by itself, with its safeguards:
+   * - Only the reviewer identity's own positive vote (5 or 10) is touched. The identity comes from its own connectionData on each eligible sync.
+   * - Same guards as healStuckBuildPolicies: active, not draft, the same head on the previous look, at least 8 minutes later, the stuck state on both looks.
+   * - Once per policy, head and hour, taken before the first write.
+   * - Every reviewer write goes through writeOwnVote: the pull request is read again before each attempt (same head, the identity's entry present,
+   *   vote still the expected value), the PUT has transport retries off, and a failed PUT is read back before any retry. The restore needs a
+   *   confirmed zeroing (the PUT answered success) and a present entry with an explicit 0; an entry that was removed is not added back.
+   *   A zeroing that failed but reads 0 is not restored: a reviewer's own withdrawal also reads 0, so the vote is left for a manual check.
+   *   Residual: after a confirmed zeroing, a withdrawal to 0 inside the 2 s window reads the same as our zero and is restored over; Azure DevOps
+   *   gives a reviewer PUT no precondition, so only changes that read differently (a new vote, a new head, a removal) are detected and left alone.
+   * - Recovery is counted only by a later policy read that shows the policy approved on the same head (countRecoveredReviewerPolicies).
+   */
+  private async healStuckReviewerPolicies(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, prev: PrRow | null): Promise<void> {
+    if (snap.status !== 'active' || snap.isDraft || !prev || prev.lastMergeSourceCommit !== snap.lastMergeSourceCommit) return;
+    if (this.host.now() - new Date(prev.fetchedAt).getTime() < 8 * 60_000) return;
+    const stuck = snap.policies.filter((p) => p.reviewerQueued && p.blocking && p.evaluationId && prev.policies.some((x) => x.evaluationId === p.evaluationId && x.reviewerQueued));
+    if (stuck.length === 0) return;
+    const api = this.api(companyId, cfg, 'reviewer');
+    let botId: string;
+    try { botId = (await api.connectionData()).authenticatedUser?.id ?? ''; }
+    catch (e) { this.host.log.warn('could not read the reviewer identity for a stuck reviewer policy', { pr: snap.prId, error: String((e as Error)?.message ?? e).slice(0, 160) }); return; }
+    if (!botId) return;
+    const mine = snap.reviewers.find((r) => (r.id ?? '').toLowerCase() === botId.toLowerCase());
+    if (!mine || (mine.vote !== 5 && mine.vote !== 10)) return;
+    for (const p of stuck) {
+      const nowIso = new Date(this.host.now()).toISOString();
+      const key = `reviewerheal:${p.evaluationId}:${snap.lastMergeSourceCommit}:${Math.floor(this.host.now() / 3600_000)}`;
+      if (!(await this.store.once(companyId, key, nowIso))) continue;
+      await this.refreshReviewerVote(companyId, cfg, project, snap, botId, p.evaluationId!);
+    }
+  }
+
+  /** One refresh of the reviewer identity's own vote: 0, wait, restore. Never writes another reviewer's vote. Failures are logged, not thrown. */
+  private async refreshReviewerVote(companyId: string, cfg: Config, project: ProjectConfig, snap: PrSnapshot, botId: string, evaluationId: string): Promise<void> {
+    const api = this.api(companyId, cfg, 'reviewer');
+    const pr = { pr: snap.prId, repo: snap.repoName };
+    let before: OwnVote;
+    try { before = await this.readOwnVote(api, project.projectId, snap, botId); }
+    catch (e) { this.host.log.warn('could not re-read a stuck reviewer policy before the refresh', { ...pr, error: String((e as Error)?.message ?? e).slice(0, 160) }); return; }
+    if (!before.current || (before.vote !== 5 && before.vote !== 10)) { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr }); return; }
+    const original = before.vote;
+    const zeroed = await this.writeOwnVote(api, project.projectId, snap, botId, 0, [original], false);
+    if (zeroed.result === 'skipped') { this.host.log.info('skipped the reviewer refresh: the pull request or the reviewer vote changed', { ...pr, reason: zeroed.reason }); return; }
+    if (zeroed.result === 'failed') {
+      // Uncertain: the zeroing failed but the vote reads 0, which may be our write or a withdrawal. Nothing is restored over it.
+      if (zeroed.uncertain) this.host.log.warn('the reviewer vote reads 0 after a failed refresh: the zeroing is not confirmed; the vote was NOT restored, check the reviewer vote by hand', { ...pr, vote: original, error: zeroed.error });
+      else this.host.log.warn('could not refresh the reviewer vote on a stuck reviewer policy', { ...pr, error: zeroed.error });
+      return;
+    }
+    // The zeroing was accepted: record it, so a later read that shows the policy approved can be counted as a recovery.
+    // Non-fatal: a failure here must not skip the restore below, because the vote must not stay at 0.
+    try { await this.store.once(companyId, `reviewerheal-sent:${evaluationId}:${snap.lastMergeSourceCommit}`, new Date(this.host.now()).toISOString()); }
+    catch (e) { this.host.log.warn('could not record a reviewer refresh; recovery will not be counted for it', { ...pr, error: String((e as Error)?.message ?? e).slice(0, 160) }); }
+    this.host.metric('ado.policy.reviewer_refresh_sent', 1, { company: companyId });
+    await (this.host.clientDeps?.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(2000);
+    const restored = await this.writeOwnVote(api, project.projectId, snap, botId, original, [0], true);
+    if (restored.result === 'written') { this.host.log.info('refreshed the reviewer vote on a stuck reviewer policy', { ...pr }); return; }
+    const why = restored.result === 'skipped'
+      ? ({
+        head_changed: 'the head changed; the vote stays 0 on the old head and needs a fresh review',
+        vote_changed: 'the vote was changed by someone else in the meantime; it was left as it is',
+        removed: 'the reviewer was removed from the pull request during the refresh; it was not added back',
+      } as const)[restored.reason]
+      : 'the state could not be read or written; check the reviewer vote by hand';
+    this.host.log.warn(`reviewer vote was NOT restored after a refresh: ${why}`, { ...pr, vote: original, outcome: restored.result === 'skipped' ? restored.reason : 'failed', error: restored.result === 'failed' ? restored.error : undefined });
+  }
+
+  /** The pull request as Azure DevOps holds it now. `current`: active, not a draft and the same head. `vote`: the identity's own entry, null when it is not on the pull request. */
+  private async readOwnVote(api: AdoApi, projectId: string, snap: PrSnapshot, botId: string): Promise<OwnVote> {
+    const { data: pr } = await api.getPr(projectId, snap.repoId, snap.prId);
+    const current = pr.status === 'active' && pr.isDraft !== true && (pr.lastMergeSourceCommit?.commitId ?? '') === snap.lastMergeSourceCommit;
+    const entry = (pr.reviewers ?? []).find((r) => (r.id ?? '').toLowerCase() === botId.toLowerCase());
+    return { current, vote: typeof entry?.vote === 'number' ? entry.vote : null };
+  }
+
+  /**
+   * One write of the reviewer identity's own vote to `vote`, allowed only from one of the values in `from`.
+   * Before every attempt the pull request is read again: the head must be the same, the identity's entry present and its vote in `from`.
+   * The PUT is sent with transport retries off. After a failed PUT the vote is read back, and the pull request and the reviewer are checked again:
+   * a changed head or a removed reviewer stops the write. A readback that shows `vote` counts as written only when `readbackProves` is set.
+   * It is not set for the zeroing: a reviewer's own withdrawal also reads 0, so a failed zeroing that reads 0 is uncertain and is not restored.
+   * Otherwise a write that did not land is retried after a fresh read, at most twice. A refusal that is not transient is not retried.
+   * Azure DevOps gives the PUT no precondition, so a change inside the window between the read and the PUT is not prevented; the next read sees it.
+   */
+  private async writeOwnVote(api: AdoApi, projectId: string, snap: PrSnapshot, botId: string, vote: number, from: number[], readbackProves: boolean): Promise<OwnWrite> {
+    let lastError = '';
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let state: OwnVote;
+      try { state = await this.readOwnVote(api, projectId, snap, botId); }
+      catch (e) { return { result: 'failed', error: String((e as Error)?.message ?? e).slice(0, 160), uncertain: false }; }
+      if (!state.current) return { result: 'skipped', reason: 'head_changed' };
+      if (state.vote === null) return { result: 'skipped', reason: 'removed' };
+      if (!from.includes(state.vote)) return { result: 'skipped', reason: 'vote_changed' };
+      try { await api.putReviewer(projectId, snap.repoId, snap.prId, botId, vote, { noRetry: true }); return { result: 'written' }; }
+      catch (e) {
+        lastError = String((e as Error)?.message ?? e).slice(0, 160);
+        let after: OwnVote;
+        try { after = await this.readOwnVote(api, projectId, snap, botId); }
+        catch { return { result: 'failed', error: lastError, uncertain: true }; }
+        if (!after.current) return { result: 'skipped', reason: 'head_changed' };
+        if (after.vote === null) return { result: 'skipped', reason: 'removed' };
+        if (after.vote === vote) return readbackProves ? { result: 'written' } : { result: 'failed', error: lastError, uncertain: true };
+        if (!from.includes(after.vote)) return { result: 'skipped', reason: 'vote_changed' };
+        if (!(e instanceof AdoError) || (e.code !== 'ado_unavailable' && e.code !== 'ado_rate_limited')) return { result: 'failed', error: lastError, uncertain: false };
+      }
+    }
+    return { result: 'failed', error: lastError, uncertain: false };
+  }
+
+  /**
+   * Counts a reviewer refresh as recovered only when a later policy read shows that the refreshed policy is approved on the same head.
+   * A zeroing that was sent but not followed by this read is not a recovery. Once per policy and head.
+   */
+  private async countRecoveredReviewerPolicies(companyId: string, snap: PrSnapshot, prev: PrRow | null): Promise<void> {
+    if (!prev || prev.lastMergeSourceCommit !== snap.lastMergeSourceCommit) return;
+    const nowIso = new Date(this.host.now()).toISOString();
+    for (const p of snap.policies) {
+      if (!p.evaluationId || p.status !== 'approved' || !prev.policies.some((x) => x.evaluationId === p.evaluationId && x.reviewerQueued)) continue;
+      if (!(await this.store.seen(companyId, `reviewerheal-sent:${p.evaluationId}:${snap.lastMergeSourceCommit}`))) continue;
+      if (!(await this.store.once(companyId, `reviewerheal-recovered:${p.evaluationId}:${snap.lastMergeSourceCommit}`, nowIso))) continue;
+      this.host.log.info('a stuck reviewer policy cleared after the refresh', { pr: snap.prId, repo: snap.repoName });
+      this.host.metric('ado.policy.reviewer_recovered', 1, { company: companyId });
+    }
+  }
+
   private nextReconcile(cfg: Config, snap: PrSnapshot, jitterSeed: number): string | null {
     if (snap.terminal) return null;
     const minutes = snap.isDraft ? cfg.reconcile.dormantIntervalMinutes : cfg.reconcile.activeIntervalMinutes;
@@ -162,6 +294,8 @@ export class Service {
     const prev = await this.store.getPr(companyId, snap.projectId, snap.repoId, prId);
     const nowIso = new Date(this.host.now()).toISOString();
     await this.healStuckBuildPolicies(companyId, cfg, project, snap, prev);
+    await this.countRecoveredReviewerPolicies(companyId, snap, prev);
+    await this.healStuckReviewerPolicies(companyId, cfg, project, snap, prev);
     await this.store.upsertPr(companyId, snap, { nowIso, changed: snapshotChanged(prev, snap), nextReconcileAt: this.nextReconcile(cfg, snap, prId) });
     await this.discoverLinks(companyId, cfg, snap);
     const links = await this.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));

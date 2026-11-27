@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.4
+
+- A stuck "Minimum number of reviewers" policy is refreshed by the plugin (ALRAA-2970). After a push the policy can stay queued with empty context although the reviewer identity's own vote is on the pull request. On the second look (same head, at least 8 minutes later, queued with empty context on both looks, the reviewer identity's own vote 5 or 10) the plugin does what the board's refresh-reviewer-vote does: it re-reads the pull request, zeroes the reviewer identity's own vote, waits 2 seconds, re-reads again and restores the vote only if the identity's entry is present with an explicit 0 and the head is unchanged. Every write re-reads the pull request first and is sent with transport retries off; a failed write is read back, and sent again only after a fresh read if it did not land (at most twice). A removed reviewer is not added back. A zeroing whose answer failed and that reads 0 is not restored over: a reviewer's own withdrawal also reads 0, so the vote is left at 0 and a warning asks for a check by hand. It never writes another reviewer's vote and sends no policy re-evaluation. At most once per policy, head and hour. Metrics: `ado.policy.reviewer_refresh_sent` (the zeroing was accepted) and `ado.policy.reviewer_recovered` (a later read shows the policy approved on the same head). A refresh that is not followed by a recovery is not counted as one. No new capability, permission, scope, secret or config field.
+
 ## 0.17.3
 
 - Fix: ctx.db array parameters broke ANY($n::text[]) (release bundle tick, env approval moves)
