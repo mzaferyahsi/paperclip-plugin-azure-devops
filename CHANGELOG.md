@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.2
+
+- Merge release: 0.17.1 plus the 0.16.2-0.16.5 line (no confirmation card on closed issues, `ado_pipeline_run_cancel_apply`, shorter tool descriptions, `ado_pr_policy_queue_apply` policy=reviewers, Git CreateRepository check before `ado_repo_create`, skill changes). Keeps every 0.17.x feature (configured-companies skip after 3 refusals, release bundle, npm/GitHub publish). Tool count is now 52.
+
 ## 0.17.1
 
 - The worker stops asking the host for configuration of companies that have none. Configured companies are now tracked from `onConfigChanged` (the host replays stored configs at startup and sends each save, with the company id), so `inbox-drain`, `reconcile` and health no longer call `config.get` for every company. This removes the `"config.get": company context is required` host errors (about 128 an hour). A refusal counts as "no config" when it is `company context is required` or `Missing or unknown invocation scope` (the scheduled-job scope); a company is skipped only after 3 refusals in a row. Any successful read resets the count, and a config change for the company re-includes it. Other read errors are a transient skip for that run and do not count. No new capability, permission or external service; Alroze Technologies keeps its reconcile and inbox drain.
@@ -12,6 +16,23 @@
 - `ado_pipeline_run_create` is unchanged: 140 and 138 on `main` stay gated for every caller. Deploy approval control 6 accepts a bundle ledger row only while an approved bundle row backs that exact run.
 - Migration `006_release_bundle.sql` (additive). Config block `platformAdmin.deployApproval.releaseBundle`, default off; every violation refuses the config. Settings card "Staging release bundle". Tool count is now 51 (the README said 47, the manifest had 48).
 - Deviation from the design: the host refuses `CREATE TRIGGER` in plugin migrations, so the freeze trigger is replaced by CHECK constraints plus a store that never names a frozen column (tested). No transactions either: bundle row and ledger row are two ordered idempotent writes and every tick repairs a missing ledger row.
+## 0.16.5
+
+- `ado_repo_create` now checks the author identity's Git "Create repository" right before it creates a confirmation card. Without it the call fails at once with `missing_permission` and says what to grant, instead of failing after a person approved (TF401027, ALRAA-1850). `ado_permissions_get` reports `createRepository` for both identities. No new tool, capability or config.
+
+## 0.16.4
+
+- `ado_pr_policy_queue_apply` takes an optional `policy` parameter: `build` (default, unchanged) or `reviewers`. With `reviewers` it asks Azure DevOps to re-evaluate a pending (not approved) "Minimum number of reviewers" evaluation with the same PATCH on policy/evaluations/{id}, for the case where the evaluation stays queued after the votes. Same two-phase approval, same operator role, same issue rules. No new capability, no new tool, no config change.
+
+## 0.16.3
+
+- Tool descriptions and shared parameter text shortened (about 10% fewer tokens for the 49 tools: roughly 10.0k to 9.1k). Behaviour unchanged.
+
+## 0.16.2
+
+- Fix: `ado_pr_abandon_apply` (and every other gated tool) crashed with "The Azure DevOps tool failed unexpectedly" when the first issue linked to the pull request was closed: the confirmation card was put on that closed issue and the host refused ("Cannot create an interaction on a closed issue"). The card now goes on the caller's own open linked issue, then any open linked issue, then the caller's checked-out issue. If every candidate is closed the tool answers `no_open_issue_for_confirmation` instead of crashing.
+- New tool `ado_pipeline_run_cancel_apply` (operator): cancel a hung or superseded run by run id so it stops holding the agent pool. Needs a reason, is audited, starts nothing, so it needs no approval. A finished run is reported and left alone. 49 tools.
+- No new capabilities, so the upgrade is an ordinary `scripts/upgrade-live.sh` (no uninstall).
 
 ## 0.16.1
 

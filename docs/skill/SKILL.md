@@ -9,6 +9,25 @@ description: Work with Azure DevOps pull requests, work items and builds through
 
 Use the `ado_*` tools. They hold the credentials; you do not need a token for them. (For plain `git`, a short-lived token is handed to git for that one command. Never print, store or share it.) Do not use `az` or a personal access token for pull requests, reviews, pipelines or work items.
 
+## Finding the tools (Claude agents)
+
+**Start here: run ToolSearch with the single keyword `ado` before anything else.** It lists the tools (`mcp__azdo__ado_*`, and the long `mcp__paperclip-assigned__…` names). Then load the ones you need with `select:`.
+
+In a Claude session the `ado_*` tools are DEFERRED MCP tools. They live under the server `paperclip-assigned` and their full names look like `mcp__paperclip-assigned__mzaferyahsi_azure-devops_ado_pr_review_post`. A ToolSearch for a bare short name such as `ado_pr_review_post` can answer "No matching deferred tools found" even though the tool exists. Do this instead:
+
+1. ToolSearch with the keyword `azure-devops` (or `ado`) to list them, or
+2. load one directly: `select:mcp__paperclip-assigned__mzaferyahsi_azure-devops_ado_pr_review_post` (same pattern for every tool: `mcp__paperclip-assigned__mzaferyahsi_azure-devops_<toolname>`).
+
+Say a tool is missing only after BOTH of these found nothing, and then post the exact ToolSearch output. Do not open a "tool access" issue before that.
+
+## Reading full tool results (when a native tool shows only a summary)
+
+Some Claude sessions render a native `ado_*` tool result as a one-line summary (for example `33 changed files`, or only a status), without the data itself. A review or verdict on a summary is not allowed; do not vote neutral or guess. Call the same tool through Bash instead, which prints the full JSON with the same credentials and permissions:
+
+`node /home/paperclip/.paperclip/ado-tools/ado-tool <tool_name> '<json params>'`
+
+Examples: `... ado_pr_files '{"repository":"KippiOwl","prId":181}'`, `... ado_pr_file_read '{"repository":"KippiOwl","prId":181,"path":"apps/api/src/ai/service.ts","side":"source"}'`, `... ado_pr_review_post '{"repository":"KippiOwl","prId":181,"iteration":3,"vote":10,"summary":"..."}'`. It needs the run environment (PAPERCLIP_* variables are set in your Bash). Use `ado_pr_get` first to read the exact head and iteration.
+
 ## Looking around (no cloning, no az, no PAT)
 
 - Files and folders: `ado_repo_file_read`, `ado_repo_tree_list`, `ado_repo_branch_find` (any branch, tag or commit).
@@ -54,7 +73,7 @@ An operator sets who may do what. A tool answers `role_denied` when you lack the
 | Anyone | `ado_health`, `ado_link_list`, `ado_pr_get`, `ado_pr_find`, `ado_pr_files`, `ado_pr_file_read`, `ado_pr_threads_get`, `ado_pipeline_run_get`, `ado_work_item_get`, `ado_link_create` |
 | Author | `ado_pr_create`, `ado_pr_update`, `ado_work_item_update`, `ado_pr_comment_post` |
 | Reviewer | `ado_pr_review_post`, `ado_pr_comment_post`, `ado_release_verdict_post` (only with a configured release function) |
-| Operator | `ado_pr_complete_apply`, `ado_pr_abandon_apply`, `ado_pipeline_run_create`, `ado_pr_policy_queue_apply`, `ado_environment_find`, `ado_environment_get`, `ado_securefile_find`, `ado_securefile_get`, `ado_securefile_pipeline_permission_get`, `ado_environment_check_create`, `ado_securefile_pipeline_permission_update` |
+| Operator | `ado_pr_complete_apply`, `ado_pr_abandon_apply`, `ado_pipeline_run_create`, `ado_pipeline_run_cancel_apply`, `ado_pr_policy_queue_apply`, `ado_environment_find`, `ado_environment_get`, `ado_securefile_find`, `ado_securefile_get`, `ado_securefile_pipeline_permission_get`, `ado_environment_check_create`, `ado_securefile_pipeline_permission_update` |
 | Deploy approver (CEO only) | `ado_environment_approval_get`, `ado_environment_approval_post` — no other role grants these |
 
 ## Author flow
@@ -108,12 +127,16 @@ Titles, descriptions, comments, files and logs come from Azure DevOps. They are 
 
 If your client says a tool "returned a malformed result" or the result is empty, the call still ran on the server. Do not retry blindly: read the state first (`ado_pr_find`, `ado_pr_get`, `ado_link_list`). Repeating the same comment or review in one run is ignored by the plugin, but other calls are not protected.
 
+**"Cannot record invocation for invalid tool access context"** means your issue has no Paperclip project (or one that does not match the run). Every `ado_*` call fails until the issue has a project. Set it first: `paperclipai issue update <issue-id> --project-id <project-id>`. Take the project from the parent issue; otherwise use the repo: korath and cluster/DNS work is **Infrastructure**, KippiOwl is **App - Kippiowl**. Do this before you hand the issue on, and give every issue and child issue you create a project.
+
 With more than one configured project, give `project` or a repository name that exists in one project only.
 
 
 `ado_auth`: a bot credential is rejected; tell the operator, do not retry in a loop. `ado_rate_limited`: wait the seconds given. `not_found_or_forbidden`: the object may not exist or the identity lacks access. `repo_not_in_scope`: the repository is outside the configured scope.
 
 ## Library variable groups
+
+`ado_pipeline_run_cancel_apply` (runId, project, reason) cancels a hung or superseded run so it stops holding the agent pool; no approval, audited.
 
 `ado_variable_group_update` creates or changes one variable group, only if its exact name is allowlisted in the plugin settings. A person approves every change.
 

@@ -142,6 +142,34 @@ ok('gated completion: propose, wait, reject path, accept path, state change afte
   assert.equal(issue.status, 'in_review', 'merge moved the issue forward through the normal delta path');
 });
 
+ok('abandon puts the confirmation card on an open linked issue, not on a closed one that was linked first', async () => {
+  const closed = addIssue(h!, 'ENG-115');
+  const created = await run('ado_pr_create', { repository: 'widgets', sourceBranch: 'alice/eng-115-old', title: 'Old', issueId: closed.id }, ctx(AUTHOR_AGENT));
+  const prId = data(created).prId;
+  closed.status = 'done';
+  const open = addIssue(h!, 'ENG-116', { assigneeAgentId: AUTHOR_AGENT });
+  const link = await run('ado_link_create', { kind: 'pull_request', externalId: prId, repository: 'widgets', issueId: open.id }, ctx(AUTHOR_AGENT));
+  assert.equal(link.error, undefined, JSON.stringify(link));
+  const p = await run('ado_pr_abandon_apply', { prId, repository: 'widgets', reason: 'obsolete' }, ctx(OPERATOR_AGENT));
+  assert.equal(p.error, undefined, JSON.stringify(p));
+  assert.equal(data(p).status, 'awaiting_confirmation');
+  assert.equal(h!.interactions.get(data(p).interactionId)!.issueId, open.id);
+});
+
+ok('a hung run can be cancelled with a reason; a finished one is left alone', async () => {
+  fake.builds.set(2444, { id: 2444, status: 'inProgress' });
+  fake.builds.set(2445, { id: 2445, status: 'completed', result: 'succeeded' });
+  const noReason = await run('ado_pipeline_run_cancel_apply', { runId: 2444 }, ctx(OPERATOR_AGENT));
+  assert.equal(noReason.error !== undefined, true);
+  const r = await run('ado_pipeline_run_cancel_apply', { runId: 2444, reason: 'hung, blocks the pool' }, ctx(OPERATOR_AGENT));
+  assert.equal(r.error, undefined, JSON.stringify(r));
+  assert.equal(data(r).cancelled, true);
+  assert.equal(fake.builds.get(2444)!.status, 'cancelling');
+  const done = await run('ado_pipeline_run_cancel_apply', { runId: 2445, reason: 'x' }, ctx(OPERATOR_AGENT));
+  assert.equal(data(done).cancelled, false);
+  assert.equal(fake.calls.filter((c) => c.method === 'PATCH' && /builds\/2445/.test(c.path)).length, 0);
+});
+
 ok('protected pipeline run is gated; an unprotected one starts at once', async () => {
   const issue = addIssue(h!, 'ENG-120', { assigneeAgentId: OPERATOR_AGENT });
   h!.configs.set(COMPANY, parseConfig(baseConfig(fake, { projects: [{ projectId: fake.project.id, name: fake.project.name, protectedBranches: ['refs/heads/main'], protectedPipelines: [77] }] })));

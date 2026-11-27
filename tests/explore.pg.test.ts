@@ -136,6 +136,9 @@ ok('repository creation: confirmed by a person, then created; an existing name i
   enable({ repos: { allowCreate: true } });
   assert.equal((await run('ado_repo_create', { name: 'widgets' }, ctx(OPERATOR_AGENT))).error, 'already_exists');
   assert.equal((await run('ado_repo_create', { name: 'bad.git' }, ctx(OPERATOR_AGENT))).error, 'bad_request');
+  assert.equal((await run('ado_repo_create', { name: 'new-repo' }, ctx(OPERATOR_AGENT))).error, 'missing_permission');
+  assert.equal(fake.calls.filter((c) => c.method === 'POST' && /git\/repositories$/.test(c.path)).length, 0);
+  fake.permBits.set('author-bot', 256);
   const p = await run('ado_repo_create', { name: 'new-repo' }, ctx(OPERATOR_AGENT));
   assert.equal(p.error, undefined, JSON.stringify(p)); assert.equal(data(p).status, 'awaiting_confirmation'); accept(data(p).interactionId); await settleApprovedActions(svc, run);
   const row = (await h!.pg.query<{ status: string }>(`SELECT status FROM ${NS}.action WHERE id=$1`, [data(p).actionId]))[0]!;

@@ -87,7 +87,7 @@ test('config validation: defaults, shared secrets, identical identities, role ov
 });
 
 test('tool catalog: host-inferred risk matches the declared class, names unique, no destructive verbs, manifest in sync', () => {
-  assert.equal(TOOLS.length, 51);
+  assert.equal(TOOLS.length, 52);
   const permissionUpdate = TOOLS.find((t) => t.name === 'ado_securefile_pipeline_permission_update')!;
   assert.equal(permissionUpdate.cls, 'G');
   assert.equal(permissionUpdate.role, 'operator');

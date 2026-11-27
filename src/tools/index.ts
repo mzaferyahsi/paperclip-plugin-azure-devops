@@ -19,7 +19,7 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
   const gated = makeGatedTools(svc, agentName);
   const handlers: Record<string, Handler> = {
     ...makeReadTools(svc), ...makeExploreTools(svc), ...makePlatformTools(svc), ...makeWriteTools(svc, agentName), ...makeReleaseTools(svc), ...makeDeployApprovalTools(svc, agentName), ...makeBundleTools(svc),
-    ado_pr_complete_apply: gated.ado_pr_complete_apply, ado_pr_abandon_apply: gated.ado_pr_abandon_apply, ado_pipeline_run_create: gated.ado_pipeline_run_create, ado_pr_policy_queue_apply: gated.ado_pr_policy_queue_apply,
+    ado_pr_complete_apply: gated.ado_pr_complete_apply, ado_pr_abandon_apply: gated.ado_pr_abandon_apply, ado_pipeline_run_create: gated.ado_pipeline_run_create, ado_pr_policy_queue_apply: gated.ado_pr_policy_queue_apply, ado_pipeline_run_cancel_apply: gated.ado_pipeline_run_cancel_apply,
     ado_securefile_pipeline_permission_update: gated.ado_securefile_pipeline_permission_update, ado_variable_group_update: gated.ado_variable_group_update, ado_environment_check_create: gated.ado_environment_check_create,
     ado_pipeline_create: gated.ado_pipeline_create, ado_pipeline_update: gated.ado_pipeline_update, ado_repo_create: gated.ado_repo_create,
     ado_pr_approval_get: gated.ado_pr_approval_get, ado_pr_approval_post: gated.ado_pr_approval_post, ado_pr_gate_post: gated.ado_pr_gate_post,

@@ -403,6 +403,28 @@ ok('other gated tools keep "already applied" for a repeated completion proposal'
   assert.equal(p2.actionId, p1.actionId);
 });
 
+ok("policy 'reviewers' re-evaluates only a pending reviewers evaluation, after approval", async () => {
+  setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
+  const { prId } = await readyPr('ENG-460', 'alice/eng-460-reviewers');
+  const issue = addIssue(h!, 'ENG-461', { assigneeAgentId: OPERATOR_AGENT });
+  const ctx3 = () => { const c = ctx(OPERATOR_AGENT); h!.checkouts.set(c.runId, issue.id); return c; };
+  const patches = () => fake.calls.filter((c) => c.method === 'PATCH' && /policy\/evaluations\//.test(c.path)).length;
+  const args = { prId, repository: 'widgets', policy: 'reviewers', reason: 'queued after all votes' };
+  const cfgOf = (type: string, status: string) => ({ status, configuration: { isBlocking: true, isEnabled: true, type: { displayName: type } } });
+  // Nothing pending: refused. A pending Build evaluation is not touched by policy=reviewers.
+  fake.evaluations.set(prId, [cfgOf('Minimum number of reviewers', 'approved'), cfgOf('Build', 'queued')]);
+  assert.equal((await run('ado_pr_policy_queue_apply', args, ctx3())).error, 'not_ready');
+  assert.equal((await run('ado_pr_policy_queue_apply', { ...args, policy: 'other' }, ctx3())).error, 'bad_request');
+  fake.evaluations.set(prId, [cfgOf('Minimum number of reviewers', 'queued'), cfgOf('Build', 'queued')]);
+  const before = patches();
+  const first = data(await run('ado_pr_policy_queue_apply', args, ctx3()));
+  assert.equal(first.status, 'awaiting_approval', JSON.stringify(first));
+  assert.equal(patches(), before, 'nothing requeued by proposing');
+  assert.equal((await run('ado_pr_approval_post', { actionId: first.actionId, decision: 'approve' }, ctx(CEO))).error, undefined);
+  assert.equal(await settleApprovedActions(svc, run), 1);
+  assert.equal(patches(), before + 1, 'only the reviewers evaluation was requeued, not the Build one');
+});
+
 ok('queueing a build policy is approved first, bound to the head commit, runs once, and a later attempt needs a new approval', async () => {
   setMode(approval({ approverAgentIds: [CEO, TECH_LEAD] }));
   const { prId } = await readyPr('ENG-450', 'alice/eng-450-policy');

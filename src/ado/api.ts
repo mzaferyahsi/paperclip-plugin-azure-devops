@@ -165,14 +165,17 @@ export class AdoApi {
   }
   abandonPr(project: string, repo: string, prId: number) { return this.updatePr(project, repo, prId, { status: 'abandoned' }); }
 
+  /** Ask Azure DevOps to cancel a build (status 'cancelling'). */
+  async cancelBuild(project: string, buildId: number) {
+    positive(buildId);
+    return (await this.c.request<{ id?: number; status?: string; result?: string }>('PATCH', `build/builds/${buildId}`, { project, body: { status: 'cancelling' } })).data;
+  }
   getBuild(project: string, buildId: number) { return this.c.get<AdoBuild>(`build/builds/${buildId}`, undefined, project); }
   // ---- release bundle (0.17.0): raw reads the bundle engine compares itself, a cancel, and the commit/artifact reads
   async getBuildRaw(project: string, buildId: number) { return this.c.get<Record<string, unknown>>(`build/builds/${buildId}`, undefined, project); }
   async buildsRaw(project: string, q: { definition: number; minTime: string; top: number }) {
     return list<Record<string, unknown>>(await this.c.get('build/builds', { definitions: q.definition, minTime: q.minTime, statusFilter: 'all', queryOrder: 'queueTimeDescending', $top: q.top }, project));
   }
-  /** Ask Azure DevOps to cancel a run. Narrowing only; the bundle calls it for a run that still waits at the environment approval. */
-  async cancelBuild(project: string, buildId: number) { await this.c.request('PATCH', `build/builds/${positive(buildId)}`, { project, body: { status: 'cancelling' } }); }
   /** Commits main has that `commit` lacks (aheadCount) and commits `commit` has that main lacks (behindCount). Base is the commit, target is main. */
   async commitVsBranch(project: string, repo: string, commit: string, branch: string, targetType: 'branch' | 'commit' = 'branch') {
     const r = await this.c.get<{ aheadCount?: number; behindCount?: number; changeCounts?: Record<string, number> }>(`${git(repo)}/diffs/commits`, { baseVersion: commit, baseVersionType: 'commit', targetVersion: branch, targetVersionType: targetType, $top: 1 }, project);
@@ -379,8 +382,8 @@ export class AdoApi {
   }
 
   /** The caller's own permissions on the project's Git repositories (security namespace 2e9eb7ed-..., token repoV2/<projectId>). */
-  async gitPermissions(projectId: string, repoId?: string): Promise<Record<'readRepos' | 'push' | 'createBranch' | 'editPolicies' | 'contributeToPullRequests' | 'bypassPullRequestPolicy' | 'managePermissions', boolean | null>> {
-    const bits = { readRepos: 2, push: 4, createBranch: 16, editPolicies: 2048, managePermissions: 8192, contributeToPullRequests: 16384, bypassPullRequestPolicy: 32768 } as const;
+  async gitPermissions(projectId: string, repoId?: string): Promise<Record<'readRepos' | 'createRepository' | 'push' | 'createBranch' | 'editPolicies' | 'contributeToPullRequests' | 'bypassPullRequestPolicy' | 'managePermissions', boolean | null>> {
+    const bits = { readRepos: 2, push: 4, createRepository: 256, createBranch: 16, editPolicies: 2048, managePermissions: 8192, contributeToPullRequests: 16384, bypassPullRequestPolicy: 32768 } as const;
     const out: Record<string, boolean | null> = {};
     for (const [name, bit] of Object.entries(bits)) {
       try {

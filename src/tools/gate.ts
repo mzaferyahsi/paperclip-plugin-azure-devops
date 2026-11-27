@@ -68,6 +68,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
 
   /** A run that was started is spent: asking again is a new attempt with its own approval. */
   const SPENT_WHEN_APPLIED = new Set(['ado_pipeline_run_create', 'ado_pr_policy_queue_apply']);
+  const CLOSED_ISSUE = new Set(['done', 'cancelled']);
   const SHORT = /^[0-9a-f]{7,40}$/i;
   const sameCommit = (given: string, actual: string) => SHORT.test(given) && actual.toLowerCase().startsWith(given.toLowerCase());
 
@@ -271,10 +272,16 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   }
 
   async function issueFor(run: RunCtx, links: Awaited<ReturnType<typeof svc.store.linksForObject>>): Promise<string> {
-    const exact = links.find((l) => l.confidence === 'exact');
-    if (exact) return exact.issueId;
+    const exact = links.filter((l) => l.confidence === 'exact');
     const mine = await svc.issueForRun(run.companyId, run.agentId, undefined, run.runId);
-    if (mine) return mine.id;
+    // A confirmation card cannot be put on a closed issue, so prefer the caller's own linked issue, then any open linked issue.
+    if (mine && exact.some((l) => l.issueId === mine.id) && !CLOSED_ISSUE.has(mine.status)) return mine.id;
+    for (const l of exact) {
+      const issue = await host.issues.get(run.companyId, l.issueId).catch(() => null);
+      if (issue && !CLOSED_ISSUE.has(issue.status)) return l.issueId;
+    }
+    if (mine && !CLOSED_ISSUE.has(mine.status)) return mine.id;
+    if (exact.length) throw new ToolError('no_open_issue_for_confirmation', 'Every issue linked to this object is closed, and the caller has no open issue of its own. Run this from an open issue (or link one with ado_link_create) so the confirmation has a place to appear.');
     throw new ToolError('no_issue_for_confirmation', 'No issue is linked to this object; link one with ado_link_create so the confirmation has a place to appear');
   }
 
@@ -404,21 +411,41 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   }
 
 
+  /** Cancel a hung or superseded run. Starts nothing, so it needs no approval; a reason is required and the call is audited. */
+  async function pipelineRunCancel(a: A, run: RunCtx): Promise<ToolOut> {
+    const cfg = await svc.cfg(run.companyId);
+    const project = svc.projectOf(cfg, str(a.project));
+    const buildId = num(a.runId); if (!buildId) throw new ToolError('bad_request', 'runId (the build id) is required');
+    const reason = neutralize(String(a.reason ?? '').slice(0, 500));
+    if (!reason.trim()) throw new ToolError('bad_request', 'A reason is required to cancel a run');
+    const api = svc.api(run.companyId, cfg, 'author');
+    const before = await api.getBuild(project.projectId, buildId);
+    if (before.status === 'completed') return { content: `Run ${buildId} already finished (${before.result ?? 'unknown'}); nothing to cancel.`, data: { runId: buildId, status: 'completed', result: before.result ?? null, cancelled: false } };
+    if (before.status === 'cancelling') return { content: `Run ${buildId} is already being cancelled.`, data: { runId: buildId, status: 'cancelling', cancelled: false } };
+    await api.cancelBuild(project.projectId, buildId);
+    await audit(svc, host, run, 'ado_pipeline_run_cancel_apply', { runId: buildId, projectId: project.projectId, reason }, 'applied');
+    const after = await api.getBuild(project.projectId, buildId);
+    return { content: `Run ${buildId} cancel requested (now ${after.status}).`, data: { runId: buildId, status: after.status ?? 'cancelling', result: after.result ?? null, cancelled: true } };
+  }
+
   /** Queue the Build policy of a pull request on its current head (the "Queue" button for manual-queue-only policies). Always approved first. */
   async function policyQueue(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
     const cfg = await svc.cfg(run.companyId);
     const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str(stored?.project ?? a.project) });
     const prId = num(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
+    const kindRaw = str(stored?.policy ?? a.policy) ?? 'build'; if (kindRaw !== 'build' && kindRaw !== 'reviewers') throw new ToolError('bad_request', "policy must be 'build' or 'reviewers'");
+    const kind: 'build' | 'reviewers' = kindRaw;
+    const typeName = kind === 'build' ? 'Build' : 'Minimum number of reviewers';
     const live = async () => {
       const { snap } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'gate:ado_pr_policy_queue_apply');
       const evals = await svc.api(run.companyId, cfg, 'author').policyEvaluations(project.name, project.projectId, prId);
-      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && e.configuration?.type?.displayName === 'Build');
+      const builds = evals.filter((e) => e.evaluationId && e.configuration?.isEnabled !== false && e.configuration?.type?.displayName === typeName && (kind === 'build' || e.status !== 'approved'));
       const problems: string[] = [];
       if (snap.status !== 'active') problems.push(`the pull request is ${snap.status}`);
       if (snap.isDraft) problems.push('it is a draft');
-      if (!builds.length) problems.push('it has no enabled Build policy');
-      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort() });
+      if (!builds.length) problems.push(kind === 'build' ? 'it has no enabled Build policy' : 'it has no pending Minimum number of reviewers evaluation');
+      const hash = hashArgs({ projectId: project.projectId, repository: snap.repoName, prId, commit: snap.lastMergeSourceCommit, evaluations: builds.map((e) => e.evaluationId).sort(), ...(kind === 'build' ? {} : { policy: kind }) });
       return { snap, builds, problems, hash };
     };
     return twoPhase(run, 'ado_pr_policy_queue_apply', str(a.actionId), {
@@ -435,15 +462,15 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         if (l.problems.length) throw new ToolError('not_ready', `Cannot queue the build policy: ${l.problems.join('; ')}.`);
         const names = l.builds.map((e) => neutralize(String((e.configuration?.settings as Record<string, unknown> | undefined)?.displayName ?? 'Build').slice(0, 80)));
         return { issueId: issue.id, hash: l.hash,
-          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason },
-          prompt: `Queue the build policy on ${l.snap.repoName} !${prId}?`,
-          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. This starts the Build policy run(s): ${names.join(', ')}. It does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
+          args: { projectId: project.projectId, project: project.name, repository: l.snap.repoName, prId, commit: l.snap.lastMergeSourceCommit, evaluations: l.builds.map((e) => e.evaluationId), reason, ...(kind === 'build' ? {} : { policy: kind }) },
+          prompt: kind === 'build' ? `Queue the build policy on ${l.snap.repoName} !${prId}?` : `Re-evaluate the reviewers policy on ${l.snap.repoName} !${prId}?`,
+          details: `Pull request **${l.snap.repoName} !${prId}** at commit \`${l.snap.lastMergeSourceCommit.slice(0, 12)}\`. ${kind === 'build' ? `This starts the Build policy run(s): ${names.join(', ')}.` : `This asks Azure DevOps to evaluate the pending ${typeName} policy again.`} It does not change a policy, vote or merge.\n\nReason: ${reason || 'not given'}` };
       },
       recheck: async () => { const l = await live(); return { hash: l.hash, problems: l.problems }; },
       execute: async () => {
         const l = await live(); const api = svc.api(run.companyId, cfg, 'author'); const out: Array<{ evaluationId: string; before: string | null; after: string | null }> = [];
         for (const e of l.builds) { const r = await api.requeuePolicyEvaluation(project.name, e.evaluationId!); out.push({ evaluationId: e.evaluationId!, before: e.status ?? null, after: r?.status ?? null }); }
-        return { summary: `Build policy queued on ${l.snap.repoName} !${prId}.`, data: { prId, commit: l.snap.lastMergeSourceCommit, evaluations: out } };
+        return { summary: kind === 'build' ? `Build policy queued on ${l.snap.repoName} !${prId}.` : `Reviewers policy re-evaluation requested on ${l.snap.repoName} !${prId}.`, data: { prId, commit: l.snap.lastMergeSourceCommit, evaluations: out } };
       },
     });
   }
@@ -540,6 +567,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       describe: async () => {
         const repos = await svc.read(run.companyId, cfg, (x) => x.listRepos(project.projectId));
         if (repos.some((r) => r.name.toLowerCase() === name.toLowerCase())) throw new ToolError('already_exists', 'A repository with that name already exists');
+        // Ask Azure DevOps first: without the Git "Create repository" right the approved action would only fail after a person approved it (TF401027).
+        const canCreate = (await svc.api(run.companyId, cfg, 'author').gitPermissions(project.projectId)).createRepository;
+        if (canCreate === false) throw new ToolError('missing_permission', `The plugin's author identity lacks the Git "Create repository" permission in ${neutralize(project.name)}. A project administrator must grant it (Project settings > Repositories > Security) before a confirmation is created. Check with ado_permissions_get (createRepository).`);
         const reason = neutralize(String(a.reason ?? '').slice(0, 500));
         return { issueId: await issueOf(run), hash: hashArgs(approved), args: { ...approved, project: project.name, reason }, prompt: `Create repository "${neutralize(name)}" in ${neutralize(project.name)}?`,
           details: `New empty repository **${neutralize(name)}**. The first push creates its default branch. Reason: ${reason || 'not given'}` };
@@ -778,5 +808,5 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     finally { await audit(svc, host, run, tool, target, outcome); }
   }
 
-  return { ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, workProductStep };
+  return { ado_pipeline_run_cancel_apply: pipelineRunCancel, ado_variable_group_update: variableGroupUpdate, ado_pr_policy_queue_apply: policyQueue, ado_environment_check_create: environmentCheckCreate, ado_securefile_pipeline_permission_update: secureFilePermissionUpdate, ado_pipeline_create: pipelineCreate, ado_pipeline_update: pipelineUpdate, ado_repo_create: repoCreate, ado_pr_complete_apply: prComplete, ado_pr_abandon_apply: prAbandon, ado_pipeline_run_create: pipelineRun, ado_pr_approval_get: approvalGet, ado_pr_approval_post: approvalPost, ado_pr_gate_post: gatePost, humanCard, workProductStep };
 }
