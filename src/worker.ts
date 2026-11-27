@@ -6,8 +6,9 @@ import { parseAdoUrl } from './ado/urls.ts';
 import { detectOrg, parseOrgInput } from './orgdetect.ts';
 import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
-import type { Host } from './host.ts';
+import type { Db, Host } from './host.ts';
 import { NS } from './namespace.ts';
+import { noArrayParams } from './pg-array.ts';
 import { detect, resolve } from './provider.ts';
 import { drainInbox, housekeeping, reconcileCompany } from './reconcile.ts';
 import { ConfigError, Service } from './service.ts';
@@ -33,11 +34,11 @@ const requireBoard = (a: Actor | null | undefined, what: string): string => { if
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const requireCompany = (v: unknown): string => { if (typeof v !== 'string' || !UUID.test(v)) throw new BadRequest('companyId is required'); return v; };
 
-function createHost(ctx: PluginContext): Host {
+function createHost(ctx: PluginContext, db: Db): Host {
   const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string }) =>
     ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title });
   return {
-    db: ctx.db, now: () => Date.now(), uuid: () => randomUUID(),
+    db, now: () => Date.now(), uuid: () => randomUUID(),
     log: { info: (m, x) => ctx.logger.info(m, x), warn: (m, x) => ctx.logger.warn(m, x), error: (m, x) => ctx.logger.error(m, x) },
     fetch: (u, i) => ctx.http.fetch(u, i),
     async config(companyId) {
@@ -52,7 +53,7 @@ function createHost(ctx: PluginContext): Host {
     resolveSecret: (companyId, ref, configPath) => ctx.secrets.resolve({ type: 'secret_ref', secretId: ref.secretId, ...(ref.version !== undefined ? { version: ref.version as string | number } : {}) } as never, { companyId, configPath }),
     issues: {
       async findByIdentifier(companyId, key) {
-        const r = await ctx.db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
+        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
         return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
       },
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
@@ -60,7 +61,7 @@ function createHost(ctx: PluginContext): Host {
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
       async checkedOutBy(companyId, agentId, runId) {
         try {
-          const r = await ctx.db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT i.id, i.identifier, i.status, i.assignee_agent_id, i.title FROM public.issues i WHERE i.company_id=$1 AND i.assignee_agent_id=$2 AND i.status='in_progress' AND (i.checkout_run_id=$3::uuid OR i.execution_run_id=$3::uuid) LIMIT 2`, [companyId, agentId, runId]);
+          const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT i.id, i.identifier, i.status, i.assignee_agent_id, i.title FROM public.issues i WHERE i.company_id=$1 AND i.assignee_agent_id=$2 AND i.status='in_progress' AND (i.checkout_run_id=$3::uuid OR i.execution_run_id=$3::uuid) LIMIT 2`, [companyId, agentId, runId]);
           return r.length === 1 ? { id: r[0]!.id, identifier: r[0]!.identifier, status: r[0]!.status, assigneeAgentId: r[0]!.assignee_agent_id, title: r[0]!.title } : null;
         } catch { return null; }
       },
@@ -98,7 +99,8 @@ const plugin = definePlugin({
   multiCompanyConfig: true,
 
   async setup(ctx: PluginContext) {
-    const host = createHost(ctx);
+    const db = noArrayParams(ctx.db); // the one guarded db: refuses JS array parameters (see src/pg-array.ts)
+    const host = createHost(ctx, db);
     const svc = new Service(host);
     const ingress = new WebhookIngress(host);
     if (ctx.db.namespace !== NS) ctx.logger.error('plugin schema differs from the derived namespace; SQL will fail', { host: ctx.db.namespace, derived: NS });
@@ -115,7 +117,7 @@ const plugin = definePlugin({
       try {
         for (const companyId of await host.configuredCompanies()) {
           const cfg = await host.config(companyId); if (!cfg) continue;
-          for (const r of await wireOpencodeAgents(ctx.db, companyId, cfg)) if (r.changed) ctx.logger.info('opencode tools wiring changed', { agent: r.agent, enabled: cfg.agentTools.opencodeNative });
+          for (const r of await wireOpencodeAgents(db, companyId, cfg)) if (r.changed) ctx.logger.info('opencode tools wiring changed', { agent: r.agent, enabled: cfg.agentTools.opencodeNative });
         }
       } catch (e) { ctx.logger.warn('opencode tools wiring failed', { error: String(e).slice(0, 200) }); }
       try { await settleApprovedActions(svc, runTool); } catch (e) { ctx.logger.error('settling approved actions failed', { error: String(e).slice(0, 200) }); }
@@ -144,7 +146,7 @@ const plugin = definePlugin({
       if (!cfg) return { configured: false, webhook: webhookRecipe(null), tools: TOOLS.map((t) => ({ name: t.name, cls: t.cls, role: t.role })) };
       const [conns, cursors, inbox] = await Promise.all([
         svc.store.connections(companyId), svc.store.cursors(companyId),
-        ctx.db.query<{ status: string; n: string }>(`SELECT status, count(*)::text n FROM ${NS}.webhook_inbox WHERE company_id=$1 GROUP BY status`, [companyId]),
+        db.query<{ status: string; n: string }>(`SELECT status, count(*)::text n FROM ${NS}.webhook_inbox WHERE company_id=$1 GROUP BY status`, [companyId]),
       ]);
       const v = validateConfig(cfg);
       return {
@@ -171,7 +173,7 @@ const plugin = definePlugin({
           const pr = await svc.store.findPrById(companyId, l.projectId, l.repoId, Number(l.externalId));
           out.push(pr ? { kind: l.kind, confidence: l.confidence, source: l.source, prId: pr.prId, repository: pr.repoName, title: pr.title.slice(0, 200), url: pr.url, state: prChipStatus(pr, !!cfg?.review.publishStatus), sourceBranch: pr.sourceRef.replace('refs/heads/', ''), targetBranch: pr.targetRef.replace('refs/heads/', ''), reviewers: pr.reviewers, policies: pr.policies, reviewStatus: pr.reviewStatus, fetchedAt: pr.fetchedAt }
             : { kind: l.kind, confidence: l.confidence, source: l.source, prId: Number(l.externalId), state: null });
-          const builds = pr ? await ctx.db.query(`SELECT build_id, status, result, web_url FROM ${NS}.build WHERE company_id=$1 AND project_id=$2 AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 3`, [companyId, pr.projectId, pr.sourceRef, `refs/pull/${pr.prId}/merge`]) : [];
+          const builds = pr ? await db.query(`SELECT build_id, status, result, web_url FROM ${NS}.build WHERE company_id=$1 AND project_id=$2 AND (source_branch=$3 OR source_branch=$4) ORDER BY build_id DESC LIMIT 3`, [companyId, pr.projectId, pr.sourceRef, `refs/pull/${pr.prId}/merge`]) : [];
           for (const b of builds) out.push({ kind: 'build', ...b });
         } else if (l.kind === 'work_item') {
           const w = await svc.store.getWi(companyId, l.org, l.projectId, Number(l.externalId));
@@ -239,7 +241,7 @@ const plugin = definePlugin({
       requireBoard(a.actor, 'read the git access status');
       const companyId = requireCompany(a.companyId ?? p.companyId);
       const cfg = await host.config(companyId); if (!cfg) throw new ConfigError('Not configured');
-      return gitAccessStatus(ctx.db, companyId, cfg, fileURLToPath(new URL('../host/install-git-access.sh', import.meta.url)));
+      return gitAccessStatus(db, companyId, cfg, fileURLToPath(new URL('../host/install-git-access.sh', import.meta.url)));
     });
     // Proves the broker chain without an agent run: scope, role, token, and a real git ls-remote with that token. The token never leaves the worker.
     ctx.actions.register('git-access-test', async (p, a) => {
@@ -420,7 +422,7 @@ const plugin = definePlugin({
     });
     ctx.data.register('release-bundles', async (p) => {
       const companyId = requireCompany(p.companyId);
-      const rows = await ctx.db.query(`SELECT id,issue_id,source_commit,status,expires_at,build_id,image_digest,deploy_run_id,approved_by_user_id,revoke_reason,created_at FROM ${NS}.release_bundle WHERE company_id=$1 ORDER BY created_at DESC LIMIT 10`, [companyId]);
+      const rows = await db.query(`SELECT id,issue_id,source_commit,status,expires_at,build_id,image_digest,deploy_run_id,approved_by_user_id,revoke_reason,created_at FROM ${NS}.release_bundle WHERE company_id=$1 ORDER BY created_at DESC LIMIT 10`, [companyId]);
       return { bundles: rows };
     });
     ctx.actions.register('sync-now', async (p, a) => {

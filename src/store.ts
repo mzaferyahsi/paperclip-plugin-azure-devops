@@ -1,6 +1,7 @@
 // SQL for the plugin schema. Every statement is company scoped. The schema name is derived once (namespace.ts).
 import type { Db } from './host.ts';
 import { NS } from './namespace.ts';
+import { pgTextArray } from './pg-array.ts';
 import type { PrSnapshot, WiSnapshot } from './ado/model.ts';
 
 export interface PrRow extends PrSnapshot { companyId: string; reviewRequestedAt: string | null; fetchedAt: string; changedAt: string; etag: string | null; nextReconcileAt: string | null }
@@ -124,7 +125,7 @@ export class Store {
   /** Compare-and-set: moves the row only from one of `from`, and only while args.lease still equals `fence` (a random token that every successful claim or takeover replaces, so it never repeats even within one millisecond). Returns false when another caller got there first. */
   async envApprovalMove(companyId: string, id: string, from: string[], to: { status: string; args?: Record<string, unknown>; result: Record<string, unknown>; nowIso: string; applied?: boolean; agentId?: string; runId?: string }, fence?: string): Promise<boolean> {
     return (await this.db.execute(`UPDATE ${NS}.action SET status=$4, result=$5::jsonb, args_redacted=COALESCE($6::jsonb,args_redacted), created_at=CASE WHEN $4='applying' THEN $7::timestamptz ELSE created_at END, applied_at=CASE WHEN $8 THEN $7::timestamptz ELSE applied_at END, agent_id=COALESCE($9::uuid,agent_id), run_id=COALESCE($10::uuid,run_id) WHERE company_id=$1 AND id=$2 AND status=ANY($3::text[]) AND tool='ado_environment_approval_post' AND ($11::text IS NULL OR COALESCE(args_redacted->>'lease','')=$11::text)`,
-      [companyId, id, from, to.status, JSON.stringify(to.result), to.args ? JSON.stringify(to.args) : null, to.nowIso, !!to.applied, to.agentId ?? null, to.runId ?? null, fence ?? null])).rowCount > 0;
+      [companyId, id, pgTextArray(from), to.status, JSON.stringify(to.result), to.args ? JSON.stringify(to.args) : null, to.nowIso, !!to.applied, to.agentId ?? null, to.runId ?? null, fence ?? null])).rowCount > 0;
   }
 
   async addReleaseVerdict(v: ReleaseVerdictRow): Promise<void> {

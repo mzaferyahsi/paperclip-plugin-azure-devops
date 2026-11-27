@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.17.3
+
+- Fix: ctx.db array parameters broke ANY($n::text[]) (release bundle tick, env approval moves)
+
 ## 0.17.2
 
 - Merge release: 0.17.1 plus the 0.16.2-0.16.5 line (no confirmation card on closed issues, `ado_pipeline_run_cancel_apply`, shorter tool descriptions, `ado_pr_policy_queue_apply` policy=reviewers, Git CreateRepository check before `ado_repo_create`, skill changes). Keeps every 0.17.x feature (configured-companies skip after 3 refusals, release bundle, npm/GitHub publish). Tool count is now 52.

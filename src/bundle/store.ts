@@ -4,6 +4,7 @@
 // build_pipeline_id, deploy_pipeline_id, config_snapshot, config_hash, args_hash, reason, commit_facts, created_at): tests scan this file for them.
 import type { Db } from '../host.ts';
 import { NS } from '../namespace.ts';
+import { pgTextArray } from '../pg-array.ts';
 
 export type BundleStatus = 'awaiting_confirmation' | 'active' | 'building' | 'built' | 'deploying' | 'completed' | 'failed' | 'rejected' | 'expired' | 'revoked';
 export const OPEN_STATUSES: BundleStatus[] = ['awaiting_confirmation', 'active', 'building', 'built', 'deploying'];
@@ -55,11 +56,11 @@ export class BundleStore {
     return r[0] ? bundleFromRow(r[0]) : null;
   }
   async openFor(companyId: string, projectId: string): Promise<BundleRow | null> {
-    const r = await this.db.query(`SELECT * FROM ${NS}.release_bundle WHERE company_id=$1 AND project_id=$2 AND status = ANY($3::text[]) LIMIT 1`, [companyId, projectId, OPEN_STATUSES]);
+    const r = await this.db.query(`SELECT * FROM ${NS}.release_bundle WHERE company_id=$1 AND project_id=$2 AND status = ANY($3::text[]) LIMIT 1`, [companyId, projectId, pgTextArray(OPEN_STATUSES)]);
     return r[0] ? bundleFromRow(r[0]) : null;
   }
   async open(companyId: string): Promise<BundleRow[]> {
-    return (await this.db.query(`SELECT * FROM ${NS}.release_bundle WHERE company_id=$1 AND status = ANY($2::text[]) ORDER BY created_at LIMIT 50`, [companyId, OPEN_STATUSES])).map(bundleFromRow);
+    return (await this.db.query(`SELECT * FROM ${NS}.release_bundle WHERE company_id=$1 AND status = ANY($2::text[]) ORDER BY created_at LIMIT 50`, [companyId, pgTextArray(OPEN_STATUSES)])).map(bundleFromRow);
   }
   async latestForIssue(companyId: string, issueId: string): Promise<BundleRow | null> {
     const r = await this.db.query(`SELECT * FROM ${NS}.release_bundle WHERE company_id=$1 AND issue_id=$2 ORDER BY created_at DESC LIMIT 1`, [companyId, issueId]);
@@ -153,7 +154,7 @@ export class BundleStore {
     if (o.deployUnrecorded) f.sql += ' AND deploy_run_id IS NULL';
     return (await this.db.execute(
       `UPDATE ${NS}.release_bundle SET status=$4, revoked_by=COALESCE($5, revoked_by), revoked_at=$6::timestamptz, revoke_reason=COALESCE($7, revoke_reason), result=COALESCE($8::jsonb, result), lease=NULL, lease_expires_at=NULL WHERE company_id=$1 AND id=$2 AND status = ANY($3::text[])${f.sql}`,
-      [companyId, id, from, to, o.by ?? null, nowIso, o.reason ? o.reason.slice(0, 300) : null, o.result ? JSON.stringify(o.result) : null, ...f.params])).rowCount > 0;
+      [companyId, id, pgTextArray(from), to, o.by ?? null, nowIso, o.reason ? o.reason.slice(0, 300) : null, o.result ? JSON.stringify(o.result) : null, ...f.params])).rowCount > 0;
   }
   /** Lease takeover for recovery: only when the lease has expired. */
   async renewLease(companyId: string, id: string, status: BundleStatus, lease: string, leaseExpiresIso: string, nowIso: string): Promise<boolean> {
