@@ -98,7 +98,7 @@ approverAgentIds: [<CEO agent id>]        # exactly 1 when enabled
 environments: ["kippiowl-staging"]        # subset of platformAdmin.environments; /prod/i names rejected
 deployPipelineIds: [138]                  # at most 3
 buildPipelineIds: [140]                   # at most 3
-imageRepository: "harbor.alroze.cloud/kippiowl/kippiowl"   # exact, no wildcard
+imageRepository: "registry.example.com/kippiowl/kippiowl"   # exact, no wildcard
 sourceBranch: "refs/heads/main"
 releaseVerdictFunctions: { techlead: [ids], qa: [ids], security: [ids] }
 ```

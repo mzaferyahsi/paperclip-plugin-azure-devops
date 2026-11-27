@@ -12,12 +12,12 @@ const ceo = 'a0000000-0000-4000-8000-000000000004';
 const security = 'a0000000-0000-4000-8000-000000000005';
 const adminRef = 's0000000-0000-4000-8000-000000000005';
 const tool = 'ado_release_verdict_post';
-const args = { releaseIssue: 'ALRAA-1216', sourceCommit: 'a'.repeat(40), imageReference: `harbor.alroze.cloud/kippiowl/kippiowl@sha256:${'b'.repeat(64)}`, buildId: 88, vote: 10, summary: 'Reviewed exact image' };
+const args = { releaseIssue: 'ALRAA-1216', sourceCommit: 'a'.repeat(40), imageReference: `registry.example.com/kippiowl/kippiowl@sha256:${'b'.repeat(64)}`, buildId: 88, vote: 10, summary: 'Reviewed exact image' };
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>;
 const config = () => parseConfig(baseConfig(fake, {
   identities: { ...baseConfig(fake).identities, admin: { kind: 'pat', patRef: { type: 'secret_ref', secretId: adminRef } } },
   roles: { authorAgentIds: [AUTHOR_AGENT], reviewerAgentIds: [REVIEWER_AGENT, OPERATOR_AGENT, security], operatorAgentIds: [] },
-  platformAdmin: { enabled: true, environments: ['staging'], deployApproval: { enabled: true, approverAgentIds: [ceo], environments: ['staging'], deployPipelineIds: [138], buildPipelineIds: [140], imageRepository: 'harbor.alroze.cloud/kippiowl/kippiowl', sourceBranch: 'refs/heads/main', releaseVerdictFunctions: { techlead: [REVIEWER_AGENT], qa: [OPERATOR_AGENT], security: [security] } } },
+  platformAdmin: { enabled: true, environments: ['staging'], deployApproval: { enabled: true, approverAgentIds: [ceo], environments: ['staging'], deployPipelineIds: [138], buildPipelineIds: [140], imageRepository: 'registry.example.com/kippiowl/kippiowl', sourceBranch: 'refs/heads/main', releaseVerdictFunctions: { techlead: [REVIEWER_AGENT], qa: [OPERATOR_AGENT], security: [security] } } },
 }));
 test.before(async () => {
   fake = await new FakeAdo().start(); h = await makeHarness(fake); if (!h) return;

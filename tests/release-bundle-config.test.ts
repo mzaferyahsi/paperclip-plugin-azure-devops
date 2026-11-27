@@ -11,7 +11,7 @@ export const goodRaw = (rb: Record<string, unknown> = {}, over: Record<string, u
   organization: { name: 'alroze' }, projects: [{ projectId: PROJECT, name: 'p', protectedBranches: ['refs/heads/main'], protectedPipelines: [] }],
   identities: { author: pat('s1'), reviewer: pat('s2'), admin: pat('s3') },
   roles: { authorAgentIds: [PROPOSER], reviewerAgentIds: [TL, QA, SEC] },
-  platformAdmin: { enabled: true, environments: ['kippiowl-staging'], deployApproval: { enabled: true, approverAgentIds: [CEO], environments: ['kippiowl-staging'], deployPipelineIds: [138], buildPipelineIds: [140], imageRepository: 'harbor.alroze.cloud/kippiowl/kippiowl', sourceBranch: 'refs/heads/main',
+  platformAdmin: { enabled: true, environments: ['kippiowl-staging'], deployApproval: { enabled: true, approverAgentIds: [CEO], environments: ['kippiowl-staging'], deployPipelineIds: [138], buildPipelineIds: [140], imageRepository: 'registry.example.com/kippiowl/kippiowl', sourceBranch: 'refs/heads/main',
     releaseVerdictFunctions: { techlead: [TL], qa: [QA], security: [SEC] },
     releaseBundle: { enabled: true, projectId: PROJECT, buildPipelineId: 140, deployPipelineId: 138, proposerAgentIds: [PROPOSER], approverUserIds: ['user-1'], ...rb } } },
   ...over,

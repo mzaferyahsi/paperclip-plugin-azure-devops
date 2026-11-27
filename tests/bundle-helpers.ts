@@ -11,7 +11,7 @@ export const U = (n: number) => `a0000000-0000-4000-8000-${String(n).padStart(12
 export const PROJECT = 'c0000000-0000-4000-8000-000000000001';
 export const PROPOSER = U(10), CEO = U(4), TL = U(6), QA = U(7), SEC = U(5);
 export const AUTHOR_ID = 'b0000000-0000-4000-8000-0000000000aa';
-export const REPO = 'harbor.alroze.cloud/kippiowl/kippiowl';
+export const REPO = 'registry.example.com/kippiowl/kippiowl';
 export const COMMIT = 'a'.repeat(40);
 export const DIGEST = `sha256:${'d'.repeat(64)}`;
 const pat = (id: string) => ({ kind: 'pat', patRef: { type: 'secret_ref', secretId: id } });

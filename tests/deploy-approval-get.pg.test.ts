@@ -15,7 +15,7 @@ const APPROVAL = 'b0000000-0000-4000-8000-000000000001';
 const APPROVAL_TYPE = '8C6F20A7-A545-4486-9777-F762FAFE0D4D';
 const adminRef = 's0000000-0000-4000-8000-000000000005';
 const sentinel = 'admin-sentinel';
-const REPO = 'harbor.alroze.cloud/kippiowl/kippiowl';
+const REPO = 'registry.example.com/kippiowl/kippiowl';
 const COMMIT = 'a'.repeat(40), RUN_COMMIT = 'd'.repeat(40), DIGEST = `sha256:${'b'.repeat(64)}`;
 const tool = 'ado_environment_approval_get';
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>; let release: TestIssue;
@@ -125,7 +125,7 @@ ok('control 3: wrong pipeline (141, 140, unlisted), finished run, other branch o
 });
 ok('control 4: digest, repository, commit and build id are bound to the independent build', async () => {
   const params = (over: Record<string, unknown>) => fake.builds.set(77, deployBuild({ templateParameters: { imageReference: `${REPO}@${DIGEST}`, sourceCommit: COMMIT, buildId: '88', ...over } }));
-  for (const over of [{ imageReference: `harbor.alroze.cloud/other/app@${DIGEST}` }, { imageReference: `${REPO}:latest` }, { imageReference: `${REPO}@sha256:${'B'.repeat(64)}` }, { imageReference: `${REPO}@sha256:abc` }, { imageReference: `${REPO}-evil@${DIGEST}` }, { imageReference: undefined }, { sourceCommit: 'abc' }, { sourceCommit: COMMIT.toUpperCase() }, { sourceCommit: undefined }, { buildId: '0' }, { buildId: 'x' }, { buildId: '88 ' }, { buildId: undefined }]) { params(over); await refuses('binding_mismatch'); }
+  for (const over of [{ imageReference: `registry.example.com/other/app@${DIGEST}` }, { imageReference: `${REPO}:latest` }, { imageReference: `${REPO}@sha256:${'B'.repeat(64)}` }, { imageReference: `${REPO}@sha256:abc` }, { imageReference: `${REPO}-evil@${DIGEST}` }, { imageReference: undefined }, { sourceCommit: 'abc' }, { sourceCommit: COMMIT.toUpperCase() }, { sourceCommit: undefined }, { buildId: '0' }, { buildId: 'x' }, { buildId: '88 ' }, { buildId: undefined }]) { params(over); await refuses('binding_mismatch'); }
   params({ sourceCommit: 'e'.repeat(40) }); await refuses('binding_mismatch'); // build 88 was made from another commit
   params({ buildId: '89' }); await refuses('binding_mismatch'); // unknown build
   params({}); fake.builds.set(88, imageBuild({ status: 'inProgress', result: undefined })); await refuses('binding_mismatch');

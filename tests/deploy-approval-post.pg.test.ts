@@ -15,7 +15,7 @@ const APPROVAL = 'b0000000-0000-4000-8000-000000000001';
 const APPROVAL_TYPE = '8C6F20A7-A545-4486-9777-F762FAFE0D4D';
 const adminRef = 's0000000-0000-4000-8000-000000000005';
 const sentinel = 'admin-sentinel';
-const REPO = 'harbor.alroze.cloud/kippiowl/kippiowl';
+const REPO = 'registry.example.com/kippiowl/kippiowl';
 const COMMIT = 'a'.repeat(40), RUN_COMMIT = 'd'.repeat(40), DIGEST = `sha256:${'b'.repeat(64)}`;
 const tool = 'ado_environment_approval_post';
 let fake: FakeAdo; let h: Harness | null; let svc: Service; let run: ReturnType<typeof makeToolRunner>; let release: TestIssue;
@@ -88,12 +88,12 @@ ok('audit row names the CEO agent and Paperclip run, with all resolved ids, and 
   for (const fn of ['techlead', 'qa', 'security']) assert.equal(d.verdictIds[fn].length, 1);
   assert.deepEqual(d.requesterIds, [REQUESTER]);
   const text = JSON.stringify(a);
-  assert.doesNotMatch(text, new RegExp(ADMIN, 'i'), 'the administration identity id is not in the audit row'); assert.doesNotMatch(text, /primroseyahsi/i);
+  assert.doesNotMatch(text, new RegExp(ADMIN, 'i'), 'the administration identity id is not in the audit row'); assert.doesNotMatch(text, /[a-z0-9._%+-]+@gmail\.com/i);
   assert.notEqual(a.actor_agent_id, ADMIN);
   // The Azure DevOps comment names the agent and the run id; the ADO identity is not claimed as the decider.
   const c = (patches()[0]!.body as Array<{ comment: string }>)[0]!.comment;
   assert.match(c, /Paperclip agent Agent \(a0000000-0000-4000-8000-000000000004\), run e0000000-0000-4000-8000-\d{12}/); assert.ok(c.includes(runId));
-  assert.doesNotMatch(c, /primroseyahsi/i);
+  assert.doesNotMatch(c, /[a-z0-9._%+-]+@gmail\.com/i);
   // Refusals and rejects are audited with the real decider too.
   await call({ approvalId: 'b0000000-0000-4000-8000-0000000000f0' }); const all = await audits();
   assert.ok(all.length >= 2); for (const x of all) { assert.equal(x.actor_agent_id, ceo); assert.equal((x.detail as any).decidedByAgentId, ceo); assert.ok((x.detail as any).paperclipRunId); assert.notEqual(x.actor_agent_id, ADMIN); }
@@ -151,7 +151,7 @@ ok('threat: digest swapped after attestation, commit swapped, new build id, are 
   params({ imageReference: `${REPO}@sha256:${'c'.repeat(64)}` }); await refused('attestation_missing'); // digest swapped after attestation
   params({ sourceCommit: 'e'.repeat(40) }); await refused('binding_mismatch'); // commit swapped
   fake.builds.set(89, imageBuild({ id: 89 })); params({ buildId: '89' }); await refused('attestation_missing'); // new build id
-  params({ imageReference: `harbor.alroze.cloud/other/app@${DIGEST}` }); await refused('binding_mismatch');
+  params({ imageReference: `registry.example.com/other/app@${DIGEST}` }); await refused('binding_mismatch');
 });
 ok('threat: stale attestation from a previous release (other release issue) does not count', async () => {
   await h!.pg.execute(`DELETE FROM ${NS}.release_verdict`); const old = addIssue(h!, 'ALRAA-1200');

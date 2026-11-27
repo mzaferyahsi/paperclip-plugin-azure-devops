@@ -15,7 +15,7 @@ const APPROVAL = 'b0000000-0000-4000-8000-000000000001';
 const APPROVAL_TYPE = '8C6F20A7-A545-4486-9777-F762FAFE0D4D';
 const adminRef = 's0000000-0000-4000-8000-000000000005';
 const sentinel = 'admin-sentinel';
-const REPO = 'harbor.alroze.cloud/kippiowl/kippiowl';
+const REPO = 'registry.example.com/kippiowl/kippiowl';
 const COMMIT = 'a'.repeat(40), RUN_COMMIT = 'd'.repeat(40), DIGEST = `sha256:${'b'.repeat(64)}`;
 const tool = 'ado_environment_approval_get';
 import { randomUUID } from 'node:crypto';

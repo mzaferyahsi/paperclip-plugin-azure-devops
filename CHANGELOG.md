@@ -103,7 +103,7 @@
 
 ## 0.15.1
 
-- Approver lookup: ask the identities API for the Account and Mail properties explicitly, and also accept a single-candidate match on the display name when ADO stores a Microsoft account as `name domain` without an Account property (seen for primroseyahsi@gmail.com). The not_an_ado_identity error now reports how many candidates came back and how many matched. Still requires exactly one active, non-group, non-plugin identity.
+- Approver lookup: ask the identities API for the Account and Mail properties explicitly, and also accept a single-candidate match on the display name when ADO stores a Microsoft account as `name domain` without an Account property (seen for a personal Microsoft account). The not_an_ado_identity error now reports how many candidates came back and how many matched. Still requires exactly one active, non-group, non-plugin identity.
 
 ## 0.15.0
 
