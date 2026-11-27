@@ -93,7 +93,7 @@ export function makeExploreTools(svc: Service) {
       const d = await read(run, cfg, (api) => api.getBuildDefinition(project.projectId, id));
       return { content: `Pipeline ${id}: ${d.queueStatus ?? 'unknown'}.`, data: { pipeline: {
         id, name: short(d.name ?? '', 100), folder: short(d.path ?? '', 100), queueStatus: d.queueStatus ?? null, revision: d.revision ?? null, queue: d.queue ? { id: d.queue.id ?? null, name: short(d.queue.name ?? '', 60) } : null,
-        yamlPath: d.process?.yamlFilename ? short(d.process.yamlFilename, 200) : null, repository: d.repository?.name ? short(d.repository.name, 80) : null, defaultBranch: (d.repository?.defaultBranch ?? '').replace('refs/heads/', '') || null,
+        yamlPath: d.process?.yamlFilename ? short(d.process.yamlFilename, 200) : null, repository: d.repository?.name ? short(d.repository.name, 80) : null, repositoryId: d.repository?.id ? short(d.repository.id, 60) : null, defaultBranch: (d.repository?.defaultBranch ?? '').replace('refs/heads/', '') || null,
         triggerTypes: (d.triggers ?? []).map((t) => t.triggerType ?? 'unknown'), variableGroupNames: (d.variableGroups ?? []).map((g) => short(g.name ?? '', 80)), protected: project.protectedPipelines.includes(id) } } };
     }
     const name = str(a.name); if (name && !NAME.test(name)) throw new ToolError('bad_request', 'Invalid name filter');

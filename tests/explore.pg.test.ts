@@ -35,6 +35,7 @@ ok('branches: names and heads, commit text neutralised, no e-mail addresses anyw
 ok('pipelines and runs: the definition shows names only, runs can be matched to an exact commit, no variable values leak', async () => {
   const d = await call('ado_pipeline_find', { pipelineId: 135 });
   assert.equal(data(d).pipeline.queueStatus, 'disabled'); assert.deepEqual(data(d).pipeline.variableGroupNames, ['vg-one']);
+  assert.equal(data(d).pipeline.repository, 'widgets'); assert.equal(data(d).pipeline.repositoryId, 'r1');
   assert.doesNotMatch(JSON.stringify(d), /leaked/);
   assert.equal(data(await call('ado_pipeline_find', {})).pipelines[0].id, 135);
   const runs = await call('ado_pipeline_run_find', { pipelineId: 135, commit: 'cccccccc' });

@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.18.2
+- `ado_pipeline_find` with a pipeline id also returns the definition's `repositoryId`, so the deploy repository GUID for `pipelineEvents.deployRepositoryId` can be read through the plugin.
+
 ## 0.18.1
 
 - Opt-in automatic light review requests for ready KippiOwl PRs into main (ALRAA-3216). The plugin requires a verified producer link and uses the staging light gate's reviewer policy. Each new head gets its own request and preserves prior tasks. Delta review requires approval from the assigned reviewer on the latest prior requested head. Otherwise the request calls for a full review and a recheck of prior findings. Request failures are audited and do not change the completion gate.
