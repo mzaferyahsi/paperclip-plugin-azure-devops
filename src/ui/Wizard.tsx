@@ -144,7 +144,7 @@ export function Wizard({ companyId, cfg, setCfg, getCfg, save, secrets, reloadSe
     return `Suggested ${s.author.length} authors, ${s.reviewer.length} reviewers, ${s.operator.length} operators. Adjust them on the Agents and access tab.`;
   };
   const applyTools = async (): Promise<string> => {
-    const r = await applyToolProfiles(call, companyId, rolesObj, tools, scope);
+    const r = await applyToolProfiles(call, companyId, rolesObj, tools, scope, getCfg().approval?.stagingLightGate?.enabled === true);
     setToolsApplied(await toolAccessApplied(call, companyId, rolesObj, scope));
     return scope === 'company' ? 'Every agent, including future ones, can now use the Azure DevOps tools. The plugin still enforces author, reviewer and operator roles.' : `Tool access set: ${r.created.length} profile(s) created, ${r.updated.length} updated, ${r.bound} agent(s) bound${r.unbound ? `, ${r.unbound} unbound` : ''}.`;
   };

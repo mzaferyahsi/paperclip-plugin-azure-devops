@@ -1,11 +1,14 @@
 // The slice of the Paperclip plugin context the core logic needs, as a port. worker.ts adapts ctx to it; tests supply a fake.
 import type { Config, SecretRef } from './config.ts';
 import type { FetchPort } from './ado/client.ts';
+import type { ResolvedAddress } from './ado/download.ts';
 
 export interface Db {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   execute(sql: string, params?: unknown[]): Promise<{ rowCount: number }>;
 }
+export class ChildCreateNotSent extends Error {}
+
 export interface IssueRef { id: string; identifier: string; status: string; assigneeAgentId: string | null; title?: string }
 export interface InteractionState { id: string; status: string; outcome: string | null; resolvedByUserId: string | null; resolvedByAgentId: string | null }
 export interface Logger { info(m: string, meta?: Record<string, unknown>): void; warn(m: string, meta?: Record<string, unknown>): void; error(m: string, meta?: Record<string, unknown>): void }
@@ -35,9 +38,10 @@ export interface Host {
     requestConfirmation(companyId: string, issueId: string, c: { prompt: string; detailsMarkdown: string; acceptLabel: string; rejectLabel: string; idempotencyKey: string; /** Only a person may resolve the card. */ humanOnly?: boolean }): Promise<{ id: string }>;
     interaction(companyId: string, issueId: string, interactionId: string): Promise<InteractionState | null>;
     /** A new issue under `parentId` for one agent. Needs the issues.create capability; callers fall back to a comment when it throws. */
-    createChild(companyId: string, parentId: string, c: { title: string; description: string; assigneeAgentId: string }): Promise<IssueRef>;
+    createChild(companyId: string, parentId: string, c: { title: string; description: string; assigneeAgentId: string; pipelineEventOriginId?: string }): Promise<IssueRef>;
+    findPipelineEventChild(companyId: string, parentIssueId: string, originId: string): Promise<IssueRef | null>;
   };
   metric(name: string, value: number, tags?: Record<string, string>): void;
   /** Test hook / loop override. */
-  clientDeps?: { apiBase?: (cfg: Config) => string; loginBase?: string; sleep?: (ms: number) => Promise<void> };
+  clientDeps?: { apiBase?: (cfg: Config) => string; loginBase?: string; sleep?: (ms: number) => Promise<void>; signedUrlGuard?: (url: URL) => void; resolveHost?: (host: string) => Promise<ResolvedAddress[]>; validateAddresses?: (host: string, addresses: ResolvedAddress[]) => ResolvedAddress[]; downloadDeadlineMs?: number };
 }

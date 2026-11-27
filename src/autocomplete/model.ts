@@ -1,6 +1,6 @@
 // Scoped, head-bound auto-complete (ALRAA-3157, design ALRAA-3153): the pure rules. No I/O. Live facts are read by engine.ts and passed in as plain values,
 // so every rule here is testable without Azure DevOps.
-import { AUTOCOMPLETE_FIXED, type ApprovalConfig } from '../config.ts';
+import type { ApprovalConfig } from '../config.ts';
 import { functionSatisfied, type VerdictFact } from '../tools/approval.ts';
 
 /** completed_unattributed: the pull request completed at the armed head, but this request's own dispatch is not evidenced (it is not attributed to automation). */
@@ -16,26 +16,7 @@ const lc = (x: string) => x.toLowerCase();
 const HOLD_ISSUE_STATES = new Set(['cancelled', 'blocked', 'done']);
 const BOUND_ISSUE_STATES = new Set(['in_progress', 'in_review']);
 
-/** The scope of one request, from the live pull request and the pinned repository id. Any mismatch refuses with a stable code. */
-export interface ScopeFacts { org: string; projectName: string; repoName: string; repoId: string; pinnedRepoId: string | null; targetRef: string; sourceRef: string; forked: boolean }
-export function scopeRefusal(f: ScopeFacts): string | null {
-  if (lc(f.org) !== AUTOCOMPLETE_FIXED.org) return 'out_of_scope';
-  if (lc(f.projectName) !== AUTOCOMPLETE_FIXED.project) return 'out_of_scope';
-  if (lc(f.repoName) !== lc(AUTOCOMPLETE_FIXED.repository)) return 'out_of_scope';
-  if (!f.repoId || f.pinnedRepoId === null || lc(f.repoId) !== lc(f.pinnedRepoId)) return 'out_of_scope';
-  if (f.targetRef !== AUTOCOMPLETE_FIXED.targetRef) return 'out_of_scope';
-  // The source must be a branch of the same repository (no fork) and must not be the target itself.
-  if (f.forked || !f.sourceRef.startsWith('refs/heads/') || f.sourceRef === AUTOCOMPLETE_FIXED.targetRef) return 'out_of_scope';
-  return null;
-}
-
-/** The name-level scope of an arm or cancel call: checked before any Azure DevOps call. */
-export function argsScopeRefusal(o: { org: string; project?: string; repository?: string }): string | null {
-  if (lc(o.org) !== AUTOCOMPLETE_FIXED.org) return 'out_of_scope';
-  if (o.project !== undefined && lc(o.project) !== AUTOCOMPLETE_FIXED.project) return 'out_of_scope';
-  if (!o.repository || lc(o.repository) !== lc(AUTOCOMPLETE_FIXED.repository)) return 'out_of_scope';
-  return null;
-}
+export { argsScopeRefusal, scopeRefusal, type ScopeFacts } from './scope.ts';
 
 /** Everything a readiness decision reads, from live state at one moment. */
 export interface ReadyFacts {
@@ -46,6 +27,7 @@ export interface ReadyFacts {
   completionProblems: string[];
   /** Latest verdict per agent on the armed head. The arming agent's own verdict never counts. */
   verdicts: VerdictFact[]; approval: ApprovalConfig; requiredFunctions: string[]; armedBy: string;
+  evidenceUnavailable?: boolean; evidenceHeadMoved?: boolean;
   /** Active or pending non-system threads; null when they could not be read. */
   threads: number | null;
   /** Active label names; null when they could not be read. */
@@ -71,10 +53,11 @@ export function readiness(f: ReadyFacts): Readiness {
   const hits: Array<{ code: string; reason: string }> = [];
   if (f.nowMs >= f.expiresAtMs) hits.push({ code: 'expired', reason: 'the armed request has expired' });
   if (lc(f.headNow) !== lc(f.armedHead)) hits.push({ code: 'head_changed', reason: `the head moved from ${f.armedHead.slice(0, 7)} to ${f.headNow.slice(0, 7)}` });
+  else if (f.evidenceHeadMoved) hits.push({ code: 'head_changed', reason: 'the Azure DevOps head moved while reading the changed files' });
   for (const p of f.completionProblems) hits.push({ code: 'not_ready', reason: p });
+  const onHead = f.verdicts.filter((v) => v.agentId.toLowerCase() !== lc(f.armedBy));
   for (const fn of f.requiredFunctions) {
-    const onHead = f.verdicts.filter((v) => v.agentId.toLowerCase() !== lc(f.armedBy));
-    if (!functionSatisfied(fn, onHead, f.approval)) hits.push({ code: 'verdict_missing', reason: `no ${fn} verdict of approved on head ${f.armedHead.slice(0, 7)} from an agent other than the arming agent` });
+    if (!functionSatisfied(fn, onHead, f.approval)) hits.push({ code: fn === 'security' && f.evidenceUnavailable ? 'evidence_unavailable' : 'verdict_missing', reason: `no ${fn} verdict of approved on head ${f.armedHead.slice(0, 7)} from an agent other than the arming agent` });
   }
   if (!f.authorized) hits.push({ code: 'authority_revoked', reason: 'the arming agent is no longer an operator, or a proposer that authored this pull request' });
   if (!f.linked) hits.push({ code: 'unlinked', reason: 'the pull request is no longer linked to the bound issue' });

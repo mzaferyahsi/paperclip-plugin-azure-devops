@@ -49,9 +49,9 @@ export const PROFILE_KEYS: Record<Role, string> = { author: 'azure-devops-author
 export const PROFILE_NAMES: Record<Role, string> = { author: 'Azure DevOps - author tools', reviewer: 'Azure DevOps - reviewer tools', operator: 'Azure DevOps - operator tools' };
 
 /** The tools a role may call: every read tool, plus the tools whose declared role matches. Deploy-approval tools have their own role, configured separately. */
-export function toolsForRole(tools: ToolLite[], role: Role): string[] {
+export function toolsForRole(tools: ToolLite[], role: Role, stagingLightGate = false): string[] {
   const roleOk = (t: ToolLite): boolean => t.role === 'any' || (role === 'author' && (t.role === 'author' || t.role === 'author_or_reviewer' || t.role === 'author_or_operator')) || (role === 'reviewer' && (t.role === 'reviewer' || t.role === 'author_or_reviewer')) || (role === 'operator' && (t.role === 'operator' || t.role === 'author_or_operator' || t.role === 'proposer' || t.role === 'approver' || t.role === 'gate'));
-  return tools.filter((t) => t.role !== 'deploy_approver' && (t.cls === 'R' || roleOk(t))).map((t) => fullToolName(t.name));
+  return tools.filter((t) => t.role !== 'deploy_approver' && (t.cls === 'R' || roleOk(t) || (stagingLightGate && role === 'author' && t.name === 'ado_pr_complete_apply'))).map((t) => fullToolName(t.name));
 }
 
 export type StepStatus = 'done' | 'todo' | 'warn' | 'optional';

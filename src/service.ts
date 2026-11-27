@@ -7,10 +7,17 @@ import { currentStatusState, toPrSnapshot, toWiSnapshot, type PrSnapshot, type W
 import { BOARD_ACCEPTED_INTERVAL, type TargetControl } from './autocomplete/target-control.ts';
 import type { Config, ProjectConfig, Role } from './config.ts';
 import { deltaEvents, prKey, snapshotChanged, type PrEvent } from './delta.ts';
-import type { Host, IssueRef } from './host.ts';
+import { ChildCreateNotSent, type Host, type IssueRef } from './host.ts';
 import { issueKeyFromBranch, issueKeyFromTitle } from './links.ts';
 import { neutralize } from './sanitize.ts';
+import { alertPayload, decideEvent, failedTasks, qaPayload, verifyDeploy } from './pipeline-events.ts';
+import { pipelineEventsOf } from './config.ts';
 import { prsForBuild, Store, type LinkRow, type PrRow } from './store.ts';
+
+/** Thrown when a delivery must be retried later without releasing its claims: another delivery owns the key, or a create outcome is unknown. */
+class RetryLater extends Error {}
+/** How long a claim is treated as in-flight before a 'claimed' row (create never attempted) may be taken over. */
+const CLAIM_GRACE_MS = 90_000;
 
 /** The identity's own state on the pull request: `current` is active, not a draft and the same head; `vote` is null when its entry is absent. */
 type OwnVote = { current: boolean; vote: number | null };
@@ -531,8 +538,141 @@ export class Service {
     const b = await this.read(companyId, cfg, (api) => api.getBuild(project.projectId, buildId));
     const nowIso = new Date(this.host.now()).toISOString();
     await this.store.upsertBuild(companyId, { org: cfg.organization.name, projectId: project.projectId, buildId, pipelineId: b.definition?.id, webUrl: b._links?.web?.href, status: b.status, result: b.result, sourceBranch: b.sourceBranch, sourceVersion: b.sourceVersion, reason: b.reason, finishedAt: b.finishTime ?? null }, nowIso);
+    // The notifier runs only on the authenticated webhook path (ALRAA-3167 review): a tool linking a historical build, or a reconciler
+    // refetch, must never file issues. `why` is `webhook:<event>` exactly on the webhook inbox path. A delivery failure propagates so
+    // `drainInbox` retries the whole event (a swallowed failure would mark the event done and lose the QA assignment or the alert).
+    if (why.startsWith('webhook:')) await this.deliverPipelineEvent(companyId, cfg, project, b, nowIso);
     if (!b.sourceBranch) return;
     for (const pr of await prsForBuild(this.host.db, companyId, project.projectId, b.sourceBranch)) await this.syncPr(companyId, cfg, project, pr.repoId, pr.prId, why);
+  }
+
+  /**
+   * Pipeline completion notifier (ALRAA-3167, design ALRAA-3156 §5): classify the finished run and create at most one native child issue under
+   * the configured parent — one QA issue per verified staging deploy (deduped per digest+build), one TechLead issue per failure or failed
+   * verification (fail closed). Every failure is retried through the webhook inbox: the caller (syncBuild) rethrows so `drainInbox` re-attempts
+    * the event, up to MAX_ATTEMPTS. Claims are keyed before the create and reconciled against its parent-scoped plugin origin.
+    * An unresolved claim is retained even after retries exhaust. Read-only toward Azure DevOps.
+   */
+  /** A deferral, not a failure: the claims stay and the inbox retries the event; reconciliation resolves the effect. */
+  async deliverPipelineEvent(companyId: string, cfg: Config, project: ProjectConfig, b: unknown, nowIso: string): Promise<void> {
+    const pe = pipelineEventsOf(cfg);
+    if (!pe.enabled) return;
+    if (project.projectId.toLowerCase() !== pe.projectId.toLowerCase()) return;
+    const d = decideEvent(b, pe);
+    const raw = b as Record<string, unknown>;
+    const defId = Number((raw.definition as Record<string, unknown> | undefined)?.id), runId = Number(raw.id), result = String(raw.result ?? '');
+    if (d.kind === 'ignore') { await this.auditEvent(companyId, defId, runId, result, 'ignored', d.reason); return; }
+    const parent = await this.host.issues.get(companyId, pe.parentIssueId);
+    if (!parent) { this.host.log.warn('pipeline events: parent issue missing', { parentIssueId: pe.parentIssueId }); return; }
+    const key = `pipeline-event:${defId}:${runId}:${result}`;
+    // Every claim this delivery takes carries a unique attempt owner: a constant subsystem label identifies no
+    // individual attempt, so a late outcome write from an earlier attempt could otherwise overwrite a replacement
+    // claim. The noteEffect write is fenced on this token (and 'created' is terminal).
+    const attemptOwner = `pipeline-event/${this.host.uuid()}`;
+    const ev = {
+      pipelineId: defId, runId, result,
+      sourceBranch: String(raw.sourceBranch ?? ''), sourceCommit: String(raw.sourceVersion ?? ''), finishTime: String(raw.finishTime ?? ''),
+    };
+    const reconcileChild = (originId: string) => this.host.issues.findPipelineEventChild(companyId, pe.parentIssueId, originId);
+    const owned = new Set<string>();
+    const release = async () => {
+      for (const k of owned) await this.store.forgetIfAt(companyId, k, nowIso, attemptOwner).catch(() => {});
+    };
+    // Claim protocol (ALRAA-3167 review 5). Claim rows move claimed -> create_sent -> created and are keyed by the
+    // immutable plugin origin id of the child, never its mutable title or assignee.
+    // - 'created' is terminal: the key never recreates and never releases.
+    // - 'create_sent': a create may have committed, so an empty origin lookup (delayed visibility) is NOT proof of
+    //   non-creation: the delivery defers and reconciliation resolves it; the row is never taken over.
+    // - 'claimed' past the grace, after a lookup that SUCCEEDED and found no child: the claimant provably died before
+    //   any create (its create_sent write failed or it never got there), so the claim may be taken over with a
+    //   CAS on (at, owner). A lookup that throws defers: a read error is never positive evidence of non-creation.
+    const claimOwned = async (k: string, originId: string): Promise<boolean> => {
+      if (await this.store.once(companyId, k, nowIso, attemptOwner, 'claimed')) {
+        owned.add(k);
+        return true;
+      }
+      const row = await this.store.effectOf(companyId, k);
+      if (!row) throw new RetryLater('claim was released; retry delivery');
+      if (row.outcome === 'created') return false;
+      let child: IssueRef | null;
+      try { child = await reconcileChild(originId); }
+      catch { throw new RetryLater('child lookup failed'); }
+      if (child) {
+        await this.store.noteEffect(companyId, k, 'created', child.id, row.owner).catch(() => {});
+        return false;
+      }
+      if (row.outcome === 'create_sent' || new Date(this.host.now()).getTime() - new Date(row.at).getTime() < CLAIM_GRACE_MS)
+        throw new RetryLater(`claim ${k} is held with no visible child yet`);
+      if (!(await this.store.takeoverClaim(companyId, k, row.at, row.owner))) throw new RetryLater(`claim ${k} expired but was already advanced (or another contender re-took it)`);
+      if (!(await this.store.once(companyId, k, nowIso, attemptOwner, 'claimed'))) throw new RetryLater(`claim ${k} re-take lost`);
+      owned.add(k);
+      return true;
+    };
+    let createMayHaveBeenSent = false;
+    const issueFor = async (title: string, description: string, assigneeAgentId: string, reason: string, originId: string): Promise<void> => {
+      // Mark every owned row before the create: only rows still owned by this attempt move on, so a takeover can
+      // never happen behind a create that may have committed. A refused mark defers instead of creating.
+      for (const k of owned) {
+        if (!(await this.store.noteEffect(companyId, k, 'create_sent', undefined, attemptOwner).catch(() => false)))
+          throw new RetryLater(`claim ${k} could not be marked create_sent`);
+      }
+      createMayHaveBeenSent = true;
+      let outcome = 'created';
+      let issue: IssueRef | null;
+      try {
+        issue = await this.host.issues.createChild(companyId, pe.parentIssueId, { title, description, assigneeAgentId, pipelineEventOriginId: originId });
+      } catch (e) {
+        if (e instanceof ChildCreateNotSent) { createMayHaveBeenSent = false; throw e; }
+        issue = await reconcileChild(originId).catch(() => null);
+        outcome = 'created_reconciled';
+        if (!issue) {
+          await this.auditEvent(companyId, defId, runId, result, 'create_unknown', reason).catch(() => {});
+          throw new RetryLater('create outcome unknown with no visible child');
+        }
+      }
+      for (const k of owned) {
+        await this.store.noteEffect(companyId, k, 'created', issue.id, attemptOwner).catch(() => {
+          this.host.log.warn('pipeline event effect note failed', { key: k });
+        });
+      }
+      await this.auditEvent(companyId, defId, runId, result, outcome, reason, { issueId: issue.id, identifier: issue.identifier ?? '' }).catch(() => this.host.log.warn('pipeline event audit failed', { issueId: issue.id }));
+    };
+    try {
+      if (d.kind === 'alert') {
+        const timeline = await this.read(companyId, cfg, (api) => failedTasks(api, project.name, runId));
+        const p = alertPayload(cfg, project.name, d.reason, ev, timeline);
+        if (!(await claimOwned(key, key))) { await this.auditEvent(companyId, defId, runId, result, 'deduped', d.reason); return; }
+        await issueFor(p.title, p.description, pe.techLeadAgentId, d.reason, key);
+        return;
+      }
+      const verdict = await this.read(companyId, cfg, (api) => verifyDeploy(api, project.name, pe, { id: runId, sourceVersion: String(raw.sourceVersion ?? ''), repositoryId: String((raw.repository as Record<string, unknown> | undefined)?.id ?? ''), sourceBranch: String(raw.sourceBranch ?? '') }, d.mode, d.build140Id || null));
+      if (!verdict.ok) {
+        const p = alertPayload(cfg, project.name, `verification_failed:${verdict.reason}`, ev, { refused: true, tasks: [] });
+        if (!(await claimOwned(key, key))) { await this.auditEvent(companyId, defId, runId, result, 'deduped', d.reason); return; }
+        await issueFor(p.title, p.description, pe.techLeadAgentId, `verification_failed:${verdict.reason}`, key);
+        return;
+      }
+      const qaKey = `pipeline-event-deploy:${verdict.digest}:${verdict.buildId}`;
+      const p = qaPayload(cfg, pe, project.name, verdict, {
+        deployRunId: runId, deployFinishTime: ev.finishTime,
+        buildFinishTime: verdict.buildFinishTime,
+        mode: d.mode,
+      });
+      if (!(await claimOwned(qaKey, qaKey)) || !(await claimOwned(key, qaKey))) {
+        await release();
+        await this.auditEvent(companyId, defId, runId, result, 'deduped', d.reason);
+        return;
+      }
+      await issueFor(p.title, p.description, pe.qaAgentId, d.reason, qaKey);
+    } catch (e) {
+      if (!createMayHaveBeenSent) await release();
+      await this.auditEvent(companyId, defId, runId, result, e instanceof RetryLater ? 'deferred' : 'error', d.reason).catch(() => {});
+      throw e;
+    }
+  }
+
+  private async auditEvent(companyId: string, pipelineId: number, runId: number, result: string, outcome: string, reason: string, issue?: { issueId: string; identifier: string }): Promise<void> {
+    await this.store.audit({ id: this.host.uuid(), companyId, at: new Date(this.host.now()).toISOString(), action: 'pipeline_event', target: { pipelineId, runId, result }, outcome, detail: { reason, ...(issue ? { issueId: issue.issueId.slice(0, 100), issueIdentifier: issue.identifier.slice(0, 40) } : {}) } });
   }
 
   /** Resolve an issue the run is working on: explicit id, else the issue this run checked out, else the agent's single in-progress issue. */

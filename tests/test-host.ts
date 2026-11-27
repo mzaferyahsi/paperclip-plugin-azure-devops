@@ -4,9 +4,10 @@ import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { startPg, type TestPg } from './pg-helper.ts';
 import { NS } from '../src/namespace.ts';
-import type { Host, IssueRef, InteractionState } from '../src/host.ts';
+import { ChildCreateNotSent, type Host, type IssueRef, type InteractionState } from '../src/host.ts';
 import { parseConfig, type Config } from '../src/config.ts';
 import type { FakeAdo } from './fake-ado.ts';
+import { SendRefused } from '../src/ado/client.ts';
 
 // Every statement the plugin sends is also checked by the REAL host guard (plugin-database.js) when the host install is present.
 const HOST_DB = process.env.PC_HOST_PLUGIN_DB ?? `${process.env.PC_HOST_NODE_MODULES ?? `${homedir()}/.paperclip/cli/current/node_modules`}/@paperclipai/server/dist/services/plugin-database.js`;
@@ -30,10 +31,10 @@ export const REVIEWER_AGENT = 'a0000000-0000-4000-8000-000000000002';
 export const OPERATOR_AGENT = 'a0000000-0000-4000-8000-000000000003';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
-export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean }
+export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; pipelineEventOriginId?: string }
 export interface Harness {
   host: Host; pg: TestPg; fake: FakeAdo; now: { t: number }; issues: Map<string, TestIssue>; checkouts: Map<string, string>; configs: Map<string, Config | null>; secrets: Record<string, string>;
-  interactions: Map<string, InteractionState & { issueId: string; prompt: string }>; childIssues: { allowed: boolean }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
+  interactions: Map<string, InteractionState & { issueId: string; prompt: string }>; childIssues: { allowed: boolean; lostReplies: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
 }
 
 export const baseConfig = (fake: FakeAdo, over: Record<string, unknown> = {}) => ({
@@ -58,13 +59,14 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/005_env_approval_status.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/006_release_bundle.sql', import.meta.url), 'utf8'));
   for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/007_standing_policy.sql', import.meta.url), 'utf8'));
-  for (let i = 0; i < 2; i++) await pg.query(readFileSync(new URL('../migrations/008_autocomplete.sql', import.meta.url), 'utf8'));
+  for (let i = 0; i < 2; i++)   await pg.query(readFileSync(new URL('../migrations/008_autocomplete.sql', import.meta.url), 'utf8'));
+  await pg.query(readFileSync(new URL('../migrations/009_effect_owner_outcome.sql', import.meta.url), 'utf8'));
   const now = { t: Date.parse('2026-10-25T10:00:00Z') };
   const issues = new Map<string, TestIssue>();
   const interactions = new Map<string, InteractionState & { issueId: string; prompt: string }>();
   const configs = new Map<string, Config | null>([[COMPANY, parseConfig(baseConfig(fake, configOver))]]);
   const secrets: Record<string, string> = { [SECRET_IDS.author]: 'author-pat', [SECRET_IDS.reviewer]: 'reviewer-pat', [SECRET_IDS.hook]: 'hook-secret-value', [SECRET_IDS.basic]: 'basic-secret-value' };
-  const childIssues = { allowed: true };
+  const childIssues = { allowed: true, lostReplies: 0 };
   const checkouts = new Map<string, string>();
   const metrics: Array<[string, number]> = []; const logs: string[] = [];
   const host: Host = {
@@ -86,13 +88,26 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       requestConfirmation: async (_c, issueId, c) => { const id = randomUUID(); interactions.set(id, { id, issueId, status: 'pending', outcome: null, resolvedByUserId: null, resolvedByAgentId: null, prompt: c.prompt }); return { id }; },
       interaction: async (_c, _i, id) => interactions.get(id) ?? null,
       createChild: async (c, parentId, d) => {
-        if (!childIssues.allowed) throw new Error('capability issues.create not granted');
-        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description } as TestIssue;
-        issues.set(i.id, i); return i;
+        // A definite refusal (capability denial): the create is never attempted, so the claims may be released.
+        if (!childIssues.allowed) throw new ChildCreateNotSent('capability issues.create not granted');
+        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description, pipelineEventOriginId: d.pipelineEventOriginId } as TestIssue;
+        issues.set(i.id, i);
+        // A lost reply: the create commits, then throws (the caller sees an unknown outcome and must reconcile on the origin id).
+        if (childIssues.lostReplies > 0) { childIssues.lostReplies--; throw new Error('reply lost after commit'); }
+        return i;
       },
+      findPipelineEventChild: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.pipelineEventOriginId === originId) ?? null,
     },
     metric: (n, v) => { metrics.push([n, v]); },
-    clientDeps: { apiBase: () => fake.base, loginBase: fake.login, sleep: async () => {} },
+    // Tests download signed artifact URLs from the local fake server; anything else keeps the production guard's HTTPS rule.
+    clientDeps: {
+      apiBase: () => fake.base, loginBase: fake.login, sleep: async () => {},
+      signedUrlGuard: (u) => { if (u.protocol !== 'https:' && u.hostname !== '127.0.0.1' && u.hostname !== 'localhost') throw new SendRefused('signed_url_unexpected_destination'); },
+      // The local fake server is loopback; production validation would refuse it. This seam allows exactly the loopback fixture.
+      resolveHost: async (host) => [{ address: host, family: host.includes(':') ? 6 : 4 }],
+      validateAddresses: (_host, addrs) => addrs,
+      downloadDeadlineMs: 10_000,
+    },
   };
   return { host, pg, fake, now, issues, checkouts, configs, secrets, interactions, childIssues, metrics, logs, stop: () => pg.stop() };
 }

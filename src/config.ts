@@ -1,4 +1,5 @@
 // Per-company configuration (spec §4). Secrets appear only as { type: 'secret_ref', secretId } objects and are resolved at call time.
+import { validSensitiveGlobs, type StagingLightGateConfig } from './gate/staging-policy.ts';
 import { DEFAULT_PATTERNS, type LinkPatterns } from './links.ts';
 
 export interface SecretRef { type: 'secret_ref'; secretId: string; version?: string | number }
@@ -18,6 +19,7 @@ export interface ApprovalConfig {
   approverAgentIds: string[];
   requiredVerdictFunctions: string[];
   verdictFunctions: Record<string, string[]>;
+  stagingLightGate?: StagingLightGateConfig;
   stagingGateAgentIds: string[];
   minVerdictVote: 5 | 10;
   requirePipelinePolicy: boolean;
@@ -64,6 +66,17 @@ export const AUTOCOMPLETE_FIXED = { org: 'alroze', project: 'alroze-technologies
 export const AUTOCOMPLETE_DEFAULTS = { armTtlMinutes: 1440, maxCompletionsPerDay: 10, mergeStrategy: 'squash', deleteSourceBranch: true, requiredVerdictFunctions: ['security'] } as const;
 export const AUTOCOMPLETE_MAX_TTL_MINUTES = 4320;
 export const AUTOCOMPLETE_MAX_PER_DAY = 20;
+const KIPPIOWL_REPOSITORY_ID = 'bb36750e-6d69-4ee1-b36a-7b6536c0249c';
+/** Pipeline completion notifier (ALRAA-3167, design ALRAA-3156 §5): one native QA issue per verified staging deploy, one TechLead issue per failed or unverifiable one. Shipped off. */
+export interface PipelineEventsConfig {
+  enabled: boolean; projectId: string; producerPipelineId: number; deployPipelineId: number;
+  repositoryId: string; deployRepositoryId: string; parentIssueId: string; qaAgentId: string; techLeadAgentId: string;
+}
+/** The only scope the notifier may ever watch (ALRAA-3156 §5). Fixed in code, like AUTOCOMPLETE_FIXED: no setting widens it. The deploy pipeline lives in its own repository. */
+export const PIPELINE_EVENTS_FIXED = {
+  org: 'alroze', project: 'alroze-technologies', producerPipelineId: 140, deployPipelineId: 138,
+  repositoryId: KIPPIOWL_REPOSITORY_ID,
+} as const;
 /** Who may arm a completion (author agents of the pull request, operators) and the readiness settings. Shipped off. */
 export interface AutoCompleteConfig {
   enabled: boolean; proposerAgentIds: string[]; requiredVerdictFunctions: string[]; armTtlMinutes: number; maxCompletionsPerDay: number;
@@ -80,6 +93,8 @@ export interface Config {
   identities: { author: IdentityConfig; reviewer: IdentityConfig; /** Optional, separate, least-privilege identity used only by the platform administration tools. */ admin?: IdentityConfig };
   /** Governed environment-check and Secure File permission tools. Everything is denied unless `enabled` and the name or id is listed. */
   platformAdmin: PlatformAdminConfig;
+  /** Pipeline completion notifier (ALRAA-3167). Present only when configured; pipelineEventsOf gives the off default. */
+  pipelineEvents?: PipelineEventsConfig;
   webhook: { hookTokenRef?: SecretRef; basicAuthUser: string; basicAuthPasswordRef?: SecretRef; publicBaseUrl?: string };
   roles: { authorAgentIds: string[]; reviewerAgentIds: string[]; operatorAgentIds: string[]; everyoneIsAuthor: boolean };
   review: { publishStatus: boolean; statusGenre: string; statusName: string; requireIndependentReviewer: boolean; maxThreadsPerReview: number };
@@ -202,6 +217,29 @@ function parseAutoComplete(v: unknown): AutoCompleteConfig {
   };
 }
 
+/** Strict parser for the pipeline events block (ALRAA-3167): unknown keys and wrong types throw; ranges and cross-field rules are returned by validateConfig. */
+function parsePipelineEvents(v: unknown): PipelineEventsConfig {
+  const bad = () => { throw new Error('Invalid pipelineEvents configuration'); };
+  if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
+  const r = rec(v);
+  const keys = ['enabled', 'projectId', 'producerPipelineId', 'deployPipelineId', 'repositoryId', 'deployRepositoryId', 'parentIssueId', 'qaAgentId', 'techLeadAgentId'];
+  if (Object.keys(r).some(k => !keys.includes(k))) bad();
+  if (r.enabled !== undefined && typeof r.enabled !== 'boolean') bad();
+  for (const k of ['projectId', 'repositoryId', 'deployRepositoryId', 'parentIssueId', 'qaAgentId', 'techLeadAgentId']) if (r[k] !== undefined && (typeof r[k] !== 'string' || (r[k] as string).length > 100)) bad();
+  const num = (key: string, d: number): number => { const x = r[key]; if (x === undefined) return d; if (typeof x !== 'number' || !Number.isSafeInteger(x)) { bad(); return d; } return x; };
+  if (r.enabled === true) { // an enabled notifier with a missing or malformed id never parses: it must refuse, not fall back (ALRAA-3167 review)
+    for (const k of ['projectId', 'repositoryId', 'deployRepositoryId', 'parentIssueId', 'qaAgentId', 'techLeadAgentId']) if (!UUID.test(String(r[k] ?? ''))) bad();
+    if (String(r.deployRepositoryId).toLowerCase() === String(r.repositoryId).toLowerCase()) bad();
+  }
+  return {
+    enabled: r.enabled === true, projectId: str(r.projectId), producerPipelineId: num('producerPipelineId', PIPELINE_EVENTS_FIXED.producerPipelineId), deployPipelineId: num('deployPipelineId', PIPELINE_EVENTS_FIXED.deployPipelineId),
+    repositoryId: str(r.repositoryId), deployRepositoryId: str(r.deployRepositoryId), parentIssueId: str(r.parentIssueId), qaAgentId: str(r.qaAgentId), techLeadAgentId: str(r.techLeadAgentId),
+  };
+}
+
+/** The pipeline events block as it applies: the configured one, or the default (off). */
+export function pipelineEventsOf(cfg: Config): PipelineEventsConfig { return cfg.pipelineEvents ?? parsePipelineEvents(undefined); }
+
 function parsePlatformAdmin(v: unknown): PlatformAdminConfig {
   const p = rec(v);
   return {
@@ -217,6 +255,21 @@ function parsePlatformAdmin(v: unknown): PlatformAdminConfig {
 }
 
 const FN = /^[a-z][a-z0-9_-]{0,30}$/;
+export function stagingLightGateOf(cfg: Pick<Config, 'approval'>): StagingLightGateConfig {
+  return cfg.approval.stagingLightGate ?? { enabled: false, sensitiveGlobs: [] };
+}
+
+function parseStagingLightGate(v: unknown): StagingLightGateConfig {
+  const bad = () => { throw new Error('Invalid approval.stagingLightGate configuration'); };
+  if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
+  const r = rec(v);
+  if (Object.keys(r).some((k) => k !== 'enabled' && k !== 'sensitiveGlobs')) bad();
+  if (r.enabled !== undefined && typeof r.enabled !== 'boolean') bad();
+  const globs = r.sensitiveGlobs ?? [];
+  if (r.sensitiveGlobs === null || !validSensitiveGlobs(globs)) bad();
+  return { enabled: r.enabled === true, sensitiveGlobs: globs as string[] };
+}
+
 function parseApproval(v: unknown): ApprovalConfig {
   const a = rec(v); const vf = rec(a.verdictFunctions);
   const verdictFunctions: Record<string, string[]> = {};
@@ -225,6 +278,7 @@ function parseApproval(v: unknown): ApprovalConfig {
   return {
     mode: a.mode === 'approvers' || a.mode === 'both' ? a.mode : 'board',
     approverAgentIds: strs(a.approverAgentIds), requiredVerdictFunctions: Array.isArray(a.requiredVerdictFunctions) ? fns : ['qa', 'security'], verdictFunctions,
+    ...(a.stagingLightGate === undefined ? {} : { stagingLightGate: parseStagingLightGate(a.stagingLightGate) }),
     stagingGateAgentIds: strs(a.stagingGateAgentIds), minVerdictVote: a.minVerdictVote === 10 ? 10 : 5,
     requirePipelinePolicy: bool(a.requirePipelinePolicy, true), pipelineOptionalRepositories: strs(a.pipelineOptionalRepositories).filter((x) => x.length <= 100), requireNoActiveThreads: bool(a.requireNoActiveThreads, true), allowUnknownAuthor: bool(a.allowUnknownAuthor, false),
     approvalTimeoutMinutes: int(a.approvalTimeoutMinutes, 240, 15, 10080), escalateToBoardOnTimeout: bool(a.escalateToBoardOnTimeout, true), boardWhenNoApprover: bool(a.boardWhenNoApprover, true), pipelineRunsByApprovers: bool(a.pipelineRunsByApprovers, true),
@@ -248,6 +302,7 @@ export function parseConfig(raw: unknown): Config {
     }),
     identities: { author: identity(ids.author), reviewer: identity(ids.reviewer), ...(ids.admin && typeof ids.admin === 'object' && !Array.isArray(ids.admin) ? { admin: identity(ids.admin) } : {}) },
     platformAdmin: parsePlatformAdmin(c.platformAdmin),
+    ...(c.pipelineEvents !== undefined ? { pipelineEvents: parsePipelineEvents(c.pipelineEvents) } : {}),
     webhook: { hookTokenRef: secret(wh.hookTokenRef), basicAuthUser: str(wh.basicAuthUser, 'paperclip'), basicAuthPasswordRef: secret(wh.basicAuthPasswordRef), publicBaseUrl: str(wh.publicBaseUrl) || undefined },
     roles: { authorAgentIds: strs(roles.authorAgentIds), reviewerAgentIds: strs(roles.reviewerAgentIds), operatorAgentIds: strs(roles.operatorAgentIds), everyoneIsAuthor: roles.everyoneIsAuthor === true },
     review: { publishStatus: bool(rev.publishStatus, true), statusGenre: str(rev.statusGenre, 'paperclip'), statusName: str(rev.statusName, 'review'), requireIndependentReviewer: bool(rev.requireIndependentReviewer, true), maxThreadsPerReview: int(rev.maxThreadsPerReview, 40, 1, 200) },
@@ -360,12 +415,56 @@ export function validateConfig(cfg: Config): { ok: boolean; errors: string[]; wa
   if ((da.enabled || da.sourceBranch) && (!/^refs\/heads\/[A-Za-z0-9._/-]+$/.test(da.sourceBranch) || da.sourceBranch.includes('..') || da.sourceBranch.endsWith('/'))) deployError('sourceBranch must be an exact refs/heads branch');
   validateReleaseBundle(cfg, errors);
   validateStandingApproval(cfg, errors);
+  validateStagingLightGate(cfg, errors);
   validateAutoComplete(cfg, errors);
+  validatePipelineEvents(cfg, errors);
   return { ok: errors.length === 0, errors, warnings };
+}
+
+/** Pipeline events rules (ALRAA-3167). The bounds always hold; the scope and the ids are checked when enabled. */
+function validatePipelineEvents(cfg: Config, errors: string[]): void {
+  const pe = pipelineEventsOf(cfg);
+  const e = (m: string) => errors.push(`pipelineEvents: ${m}`);
+  if (!Number.isSafeInteger(pe.producerPipelineId) || pe.producerPipelineId <= 0 || !Number.isSafeInteger(pe.deployPipelineId) || pe.deployPipelineId <= 0) e('pipeline ids must be positive integers');
+  if (pe.enabled && pe.producerPipelineId === pe.deployPipelineId) e('producerPipelineId and deployPipelineId must differ');
+  if (!pe.enabled) return;
+  if (cfg.organization.name.toLowerCase() !== PIPELINE_EVENTS_FIXED.org) e(`organization must be ${PIPELINE_EVENTS_FIXED.org}`);
+  const project = cfg.projects.find((p) => p.projectId.toLowerCase() === pe.projectId.toLowerCase());
+  if (!pe.projectId || !project) e('projectId must be one of projects[]');
+  if (project && project.name.toLowerCase() !== PIPELINE_EVENTS_FIXED.project) e(`projectId must be the ${PIPELINE_EVENTS_FIXED.project} project`);
+  if (pe.producerPipelineId !== PIPELINE_EVENTS_FIXED.producerPipelineId || pe.deployPipelineId !== PIPELINE_EVENTS_FIXED.deployPipelineId) e(`pipelines are fixed: build ${PIPELINE_EVENTS_FIXED.producerPipelineId}, deploy ${PIPELINE_EVENTS_FIXED.deployPipelineId}`);
+  if (!UUID.test(pe.repositoryId)) e('repositoryId must be a UUID');
+  if (pe.enabled && pe.repositoryId.toLowerCase() !== PIPELINE_EVENTS_FIXED.repositoryId) e(`repositoryId must be the approved KippiOwl repository ${PIPELINE_EVENTS_FIXED.repositoryId}`);
+  if (!UUID.test(pe.deployRepositoryId)) e('deployRepositoryId must be the UUID of the repository the deploy pipeline (138) lives in');
+  if (pe.enabled && pe.deployRepositoryId.toLowerCase() === pe.repositoryId.toLowerCase()) e('deployRepositoryId must differ from repositoryId');
+  if (!UUID.test(pe.parentIssueId)) e('parentIssueId must be the id of the parent issue created issues are filed under');
+  if (!UUID.test(pe.qaAgentId) || !UUID.test(pe.techLeadAgentId)) e('qaAgentId and techLeadAgentId must be agent ids');
+  if (pe.qaAgentId.toLowerCase() === pe.techLeadAgentId.toLowerCase()) e('qaAgentId and techLeadAgentId must differ');
 }
 
 /** The auto-complete block as it applies: the configured one, or the default (off). */
 export function autoCompleteOf(cfg: Config): AutoCompleteConfig { return cfg.platformAdmin.autoComplete ?? parseAutoComplete(undefined); }
+
+function validateStagingLightGate(cfg: Config, errors: string[]): void {
+  const light = stagingLightGateOf(cfg);
+  const ap = cfg.approval;
+  const e = (m: string) => errors.push(`approval.stagingLightGate: ${m}`);
+  const has = (ids: string[], id: string) => ids.some((x) => x.toLowerCase() === id.toLowerCase());
+  for (const id of ap.verdictFunctions.techlead ?? []) {
+    if (!has(cfg.roles.reviewerAgentIds, id)) e('every TechLead verdict agent must be a reviewer');
+    if (has(ap.approverAgentIds, id) || has(ap.verdictFunctions.security ?? [], id)) e('a TechLead verdict agent cannot also be an approver or a Security verdict agent');
+  }
+  if (!light.enabled) return;
+  if (!light.sensitiveGlobs.length) e('enabled requires at least one sensitive glob');
+  if (cfg.organization.name.toLowerCase() !== AUTOCOMPLETE_FIXED.org || !cfg.projects.some((p) =>
+    p.name.toLowerCase() === AUTOCOMPLETE_FIXED.project && (!p.repositories.length || p.repositories.some((r) => [AUTOCOMPLETE_FIXED.repository.toLowerCase(), KIPPIOWL_REPOSITORY_ID].includes(r.toLowerCase()))))) {
+    e('enabled requires the fixed KippiOwl repository scope in projects[]');
+  }
+  for (const fn of ['techlead', 'security']) {
+    const ids = ap.verdictFunctions[fn] ?? [];
+    if (!ids.length || ids.some((id) => !has(cfg.roles.reviewerAgentIds, id))) e(`enabled requires reviewer agents for ${fn}`);
+  }
+}
 
 /** Auto-complete rules (ALRAA-3157). Bounds always hold; the scope and the agents are checked when enabled. */
 function validateAutoComplete(cfg: Config, errors: string[]): void {
@@ -373,7 +472,7 @@ function validateAutoComplete(cfg: Config, errors: string[]): void {
   const e = (m: string) => errors.push(`platformAdmin.autoComplete: ${m}`);
   const within = (name: string, x: number, min: number, max: number) => { if (!Number.isInteger(x) || x < min || x > max) e(`${name} must be between ${min} and ${max}`); };
   within('armTtlMinutes', ac.armTtlMinutes, 15, AUTOCOMPLETE_MAX_TTL_MINUTES); within('maxCompletionsPerDay', ac.maxCompletionsPerDay, 1, AUTOCOMPLETE_MAX_PER_DAY);
-  if (!ac.requiredVerdictFunctions.includes('security')) e('requiredVerdictFunctions must include security');
+  if (!stagingLightGateOf(cfg).enabled && !ac.requiredVerdictFunctions.includes('security')) e('requiredVerdictFunctions must include security');
   if (!ac.enabled) return;
   if (cfg.organization.name.toLowerCase() !== AUTOCOMPLETE_FIXED.org) e(`organization must be ${AUTOCOMPLETE_FIXED.org}`);
   if (!cfg.projects.some((p) => p.name.toLowerCase() === AUTOCOMPLETE_FIXED.project)) e(`the ${AUTOCOMPLETE_FIXED.project} project must be in projects[]`);

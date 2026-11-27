@@ -173,6 +173,34 @@ function AgentTable({ agents, cfg, columns, onChange, everyoneIsAuthor }: { agen
   );
 }
 
+const TECHLEAD_DUTY = { duty: 'techlead', label: 'TechLead verdict', hint: 'Required on the exact head for the staging light gate.' } as const;
+const SECURITY_DUTY = { duty: 'security', label: 'Security verdict', hint: 'Their review votes count as the Security verdict.' } as const;
+
+function StagingLightGateCard({ cfg, set, agents, setCfg }: { cfg: Cfg; set: (patch: Cfg) => void; agents: AgentMeta[]; setCfg: (cfg: Cfg) => void }) {
+  const approval = cfg.approval ?? {};
+  const light = approval.stagingLightGate ?? {};
+  const [draft, setDraft] = useState<{ input: string; globs: string[] } | null>(null);
+  const patch = (value: Cfg) => set({ approval: { ...approval, stagingLightGate: { ...light, ...value } } });
+  return <Card title="Staging light gate" help="Applies to KippiOwl pull requests into main. TechLead reviews the current head. Sensitive changes or an incomplete file list also need Security.">
+    <Check id="staging-light-enabled" checked={light.enabled === true} onChange={(enabled) => patch({ enabled })}>Enable the staging light gate</Check>
+    {light.enabled === true && cfg.platformAdmin?.autoComplete?.enabled !== true
+      ? <Banner tone="warn">Scoped auto-complete must be enabled before a completion can be armed.</Banner> : null}
+    <div className="field">
+      <label htmlFor="staging-sensitive-globs">Sensitive path patterns</label>
+      <textarea id="staging-sensitive-globs" rows={6} value={draft && draft.globs === light.sensitiveGlobs ? draft.input : (light.sensitiveGlobs ?? []).join('\n')}
+        aria-describedby="staging-sensitive-help"
+        onChange={(e) => {
+          const input = e.target.value;
+          const globs = input.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          setDraft({ input, globs });
+          patch({ sensitiveGlobs: globs });
+        }} />
+      <span className="hint" id="staging-sensitive-help">Enter one repository-relative glob per line. Patterns are case-insensitive and support *, ** and ?.</span>
+    </div>
+    {(approval.mode ?? 'board') === 'board' ? <AgentTable agents={agents} cfg={cfg} onChange={setCfg} columns={[TECHLEAD_DUTY, SECURITY_DUTY]} /> : null}
+  </Card>;
+}
+
 const TABS = [
   { key: 'overview', label: 'Overview' },
   { key: 'connection', label: 'Connection' },
@@ -379,13 +407,14 @@ function SettingsInner({ companyId }: { companyId: string }) {
           <Segmented label="Approval mode" value={mode} onChange={(v) => set({ approval: { ...ap, mode: v } })} options={MODES.map((m) => ({ value: m.value, label: m.label }))} />
           <p className="hint">{MODES.find((m) => m.value === mode)?.text}</p>
         </Card>
+        <StagingLightGateCard cfg={cfg} set={set} agents={agents} setCfg={setCfg} />
         {mode !== 'board' ? <>
           <Card title="Approvers and verdicts" help="Approvers approve the facts the plugin verified; they do not re-review code. An approver may also be an author, but never approves a pull request they opened or proposed, and cannot give a verdict or post the staging gate result of the same commit. Verdict agents must be reviewers.">
             <AgentTable agents={agents} cfg={cfg} onChange={setCfg}
-              columns={[{ duty: 'approver', label: 'Approver', hint: 'May approve or reject.' }, { duty: 'qa', label: 'QA verdict', hint: 'Their review votes count as the QA verdict.' }, { duty: 'security', label: 'Security verdict', hint: 'Their review votes count as the Security verdict.' }, { duty: 'staging', label: 'Staging gate', hint: 'May post a staging gate result.' }]} />
+              columns={[{ duty: 'approver', label: 'Approver', hint: 'May approve or reject.' }, { duty: 'qa', label: 'QA verdict', hint: 'Their review votes count as the QA verdict.' }, SECURITY_DUTY, TECHLEAD_DUTY, { duty: 'staging', label: 'Staging gate', hint: 'May post a staging gate result.' }]} />
           </Card>
           <Card title="Rules">
-            <Check id="reqsec" checked={(ap.requiredVerdictFunctions ?? ['qa', 'security']).includes('security')} onChange={(v) => set({ approval: { ...ap, requiredVerdictFunctions: v ? ['qa', 'security'] : ['qa'] } })} hint="A QA verdict is always required.">Require a Security verdict</Check>
+            <Check id="reqsec" checked={(ap.requiredVerdictFunctions ?? ['qa', 'security']).includes('security')} onChange={(v) => { const functions = (ap.requiredVerdictFunctions ?? ['qa', 'security']).filter((fn: string) => fn !== 'security'); set({ approval: { ...ap, requiredVerdictFunctions: v ? [...functions, 'security'] : functions } }); }} hint="Applies to the existing merge approval route.">Require a Security verdict</Check>
             <Check id="appipe" checked={ap.pipelineRunsByApprovers !== false} onChange={(v) => set({ approval: { ...ap, pipelineRunsByApprovers: v } })} hint="Runs of protected pipelines or on protected branches. The proposer gives a reason; another approver agent decides; if none is allowed to, the board gets the card. Abandoning a pull request always needs a person.">Approver agents decide protected pipeline runs</Check>
             <Check id="apthr" checked={ap.requireNoActiveThreads !== false} onChange={(v) => set({ approval: { ...ap, requireNoActiveThreads: v } })}>Refuse while review threads are still active</Check>
             <Check id="appol" checked={ap.requirePipelinePolicy !== false} onChange={(v) => set({ approval: { ...ap, requirePipelinePolicy: v } })}>Refuse when the target branch has no blocking build or status policy</Check>

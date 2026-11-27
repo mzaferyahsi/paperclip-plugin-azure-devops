@@ -1,4 +1,4 @@
-import { definePlugin, runWorker, type PluginContext } from '@paperclipai/plugin-sdk';
+import { definePlugin, runWorker, type PluginContext, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from '@paperclipai/plugin-sdk';
 import { randomUUID } from 'node:crypto';
 import { AdoApi } from './ado/api.ts';
 import { AdoClient, AdoError } from './ado/client.ts';
@@ -6,7 +6,9 @@ import { parseAdoUrl } from './ado/urls.ts';
 import { detectOrg, parseOrgInput } from './orgdetect.ts';
 import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
-import type { Db, Host } from './host.ts';
+import { ChildCreateNotSent, type Db, type Host } from './host.ts';
+
+const PIPELINE_EVENT_ORIGIN = 'plugin:mzaferyahsi.azure-devops:pipeline-event';
 import { NS } from './namespace.ts';
 import { noArrayParams } from './pg-array.ts';
 import { detect, resolve } from './provider.ts';
@@ -58,6 +60,11 @@ function createHost(ctx: PluginContext, db: Db): Host {
         const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND upper(identifier)=upper($2) LIMIT 1`, [companyId, key]);
         return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
       },
+      // Parent-scoped: only an issue under the configured notifier parent can satisfy reconciliation; an unrelated same-titled issue cannot.
+      async findPipelineEventChild(companyId, parentIssueId, originId) {
+        const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
+        return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
+      },
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
@@ -76,8 +83,15 @@ function createHost(ctx: PluginContext, db: Db): Host {
         return { id: r.id };
       },
       async createChild(companyId, parentId, c) {
-        const parent = await ctx.issues.get(parentId, companyId);
-        const r = await ctx.issues.create({ companyId, parentId, ...(parent?.projectId ? { projectId: parent.projectId } : {}), title: c.title.slice(0, 200), description: c.description.slice(0, 19000), assigneeAgentId: c.assigneeAgentId, status: 'todo', originKind: 'plugin:mzaferyahsi.azure-devops:approval' } as never);
+        const parent = await ctx.issues.get(parentId, companyId).catch(() => { throw new ChildCreateNotSent('parent read failed before create'); });
+        if (!parent && c.pipelineEventOriginId) throw new ChildCreateNotSent('parent unavailable before create');
+        const r = await ctx.issues.create({ companyId, parentId, ...(parent?.projectId ? { projectId: parent.projectId } : {}), title: c.title.slice(0, 200), description: c.description.slice(0, 19000), assigneeAgentId: c.assigneeAgentId, status: 'todo', ...(c.pipelineEventOriginId ? { originKind: PIPELINE_EVENT_ORIGIN, originId: c.pipelineEventOriginId } : { originKind: 'plugin:mzaferyahsi.azure-devops:approval' }) } as never)
+          .catch((e: unknown) => {
+            // A capability denial is a definite refusal: the create was never attempted, so the claims may be released.
+            // Any other error keeps the unknown-outcome path (reconcile, never recreate).
+            if (e instanceof JsonRpcCallError && e.code === PLUGIN_RPC_ERROR_CODES.CAPABILITY_DENIED) throw new ChildCreateNotSent(String(e.message).slice(0, 120));
+            throw e;
+          });
         return toRef(r as never);
       },
       async interaction(companyId, issueId, interactionId) {

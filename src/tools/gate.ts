@@ -6,14 +6,17 @@ import { createHash } from 'node:crypto';
 import { allowEnvironment, allowPipeline, allowSecureFile, requirePlatformAdmin, variableGroupOf } from '../platform-admin.ts';
 import { APPROVAL_CHECK_TYPE } from '../ado/api.ts';
 import { AdoError } from '../ado/client.ts';
-import { isStuckReviewerEvaluation, type PrSnapshot } from '../ado/model.ts';
-import { VARIABLE_NAME, type ProjectConfig } from '../config.ts';
+import { isStuckReviewerEvaluation, toPrSnapshot, type PrSnapshot } from '../ado/model.ts';
+import { AUTOCOMPLETE_FIXED, VARIABLE_NAME, autoCompleteOf, stagingLightGateOf, type ProjectConfig } from '../config.ts';
 import { NS } from '../namespace.ts';
 import { neutralize } from '../sanitize.ts';
 import type { Service } from '../service.ts';
-import { audit, identityId, requireRepo, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
+import { audit, identityId, requireRepo, roleAllowed, toRef, ToolError, workProductStep, type RunCtx, type ToolOut } from './common.ts';
 import { evaluateApproval, type ApprovalFacts } from './approval.ts';
 import { prView } from './read.ts';
+import { armAutoComplete } from '../autocomplete/engine.ts';
+import { argsMatchFixedScope, scopeOf } from '../autocomplete/scope.ts';
+import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
 import { applyStandingAction, proposeStanding } from '../standing/engine.ts';
 
 type A = Record<string, unknown>;
@@ -130,6 +133,9 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       const stored = row.args_redacted; const prId = num(stored.prId);
       const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored.repository), project: str(stored.project) });
       const { snap, links } = await svc.syncPr(run.companyId, cfg, project, repo, prId ?? 0, 'gate:ado_pr_approval_post');
+      if (await inStagingLightScope(svc, run.companyId, cfg, project, snap)) {
+        throw new ToolError('scoped_autocomplete_required', 'Use the scoped auto-complete route for this pull request.');
+      }
       commitNow = snap.lastMergeSourceCommit;
       facts = await evaluateApproval(svc, run.companyId, cfg, project, snap, links, { approverId: run.agentId, proposerId: row.agent_id });
       const live = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
@@ -190,7 +196,7 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
     return { content: missing.length ? `Not ready: ${missing.join('; ')}.` : 'Ready: every condition holds on the current head commit.', data: {
       ready: missing.length === 0, missing, headCommit: snap.lastMergeSourceCommit, mode: cfg.approval.mode, action: action ? { id: action.id, status: action.status, tool: action.tool } : null,
       verdicts: facts.verdicts.map((v) => ({ function: v.fn, by: neutralize(names.get(v.agentId) ?? '').slice(0, 60), vote: v.vote, at: v.at })), stagingGate: facts.stagingGate,
-      policies: snap.policies.map((p) => ({ policy: neutralize(p.name.slice(0, 60)), status: p.status, blocking: p.blocking })), activeThreads: facts.activeThreads, requiredFunctions: cfg.approval.requiredVerdictFunctions } };
+      policies: snap.policies.map((p) => ({ policy: neutralize(p.name.slice(0, 60)), status: p.status, blocking: p.blocking })), activeThreads: facts.activeThreads, requiredFunctions: cfg.approval.requiredVerdictFunctions, ...facts.lightGate } };
   }
 
   /** A staging or deployment check on the exact commit, posted by the agent that ran it. */
@@ -341,8 +347,25 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
   async function prComplete(a0: A, run: RunCtx): Promise<ToolOut> {
     const { stored, a } = await storedArgs(run, a0);
     const cfg = await svc.cfg(run.companyId);
-    const { project, repo } = await requireRepo(svc, run.companyId, cfg, { repository: str(stored?.repository ?? a.repository), project: str(stored?.project ?? a.project) });
+    const repo = str(stored?.repository ?? a.repository);
+    if (!repo) throw new ToolError('bad_request', 'repository is required');
+    const project = await svc.projectForRepo(run.companyId, cfg, str(stored?.project ?? a.project), repo);
+    const candidate = lightGateCandidate(cfg, project.name, repo);
+    const repoAllowed = svc.repoAllowed(project, repo);
+    if (!candidate && !repoAllowed) throw new ToolError('repo_not_in_scope', 'Repository is not in the configured scope');
     const prId = num(stored?.prId ?? a.prId); if (!prId) throw new ToolError('bad_request', 'prId is required');
+    const legacyRefusal = () => new ToolError('scoped_autocomplete_required', 'This approval action cannot complete a pull request covered by the staging light gate. Arm the current head from the bound issue.');
+    if (candidate) {
+      const snap = await svc.snapshotReadOnly(run.companyId, cfg, project, repo, prId);
+      if ((!stored || snap.status !== 'completed') && await inStagingLightScope(svc, run.companyId, cfg, project, snap)) {
+        if (stored) throw legacyRefusal();
+        if (!autoCompleteOf(cfg).enabled) throw new ToolError('not_enabled', 'Scoped auto-complete is switched off in the plugin settings.');
+        // The scoped route always uses the configured auto-complete strategy and holds.
+        return armAutoComplete(svc, host, run, { ...a, prId, project: project.name, repository: AUTOCOMPLETE_FIXED.repository });
+      }
+    }
+    if (!repoAllowed) throw new ToolError('repo_not_in_scope', 'Repository is not in the configured scope');
+    if (!roleAllowed(cfg, run.agentId, 'proposer')) throw new ToolError('role_denied', 'This agent may not propose legacy pull request completion.');
     const strategy = str(stored?.strategy ?? a.mergeStrategy) ?? 'squash';
     if (!STRATEGIES.includes(strategy)) throw new ToolError('bad_request', `mergeStrategy must be one of ${STRATEGIES.join(', ')}`);
     const opts = { mergeStrategy: strategy, deleteSourceBranch: stored ? stored.deleteSourceBranch !== false : a.deleteSourceBranch !== false, transitionWorkItems: stored ? stored.transitionWorkItems === true : a.transitionWorkItems === true };
@@ -352,6 +375,10 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
       facts: async () => { const { snap, links } = await current(prId); return evaluateApproval(svc, run.companyId, cfg, project, snap, links, { proposerId: run.agentId }); },
       describe: async () => {
         const { snap, links } = await current(prId);
+        if (argsMatchFixedScope(cfg, snap.projectName, snap.repoName)) {
+          const liveCfg = await svc.cfg(run.companyId);
+          if (await inStagingLightScope(svc, run.companyId, liveCfg, project, snap)) throw legacyRefusal();
+        }
         // An author-role agent may ask for approval of its own pull request only; operators may ask for any.
         const isOperator = cfg.roles.operatorAgentIds.some((x) => x.toLowerCase() === run.agentId.toLowerCase());
         if (!isOperator && !links.some((l) => l.authorAgentId && l.authorAgentId.toLowerCase() === run.agentId.toLowerCase())) throw new ToolError('role_denied', 'Only an operator, or the agent that authored this pull request, may propose completing it');
@@ -376,7 +403,22 @@ export function makeGatedTools(svc: Service, agentName: (companyId: string, agen
         // The merge is of the commit that was approved. Azure DevOps refuses it if the branch moved; so do we, before asking.
         const approved = str(row.args_redacted.commit);
         if (!approved || approved !== snap.lastMergeSourceCommit) throw new ToolError('state_changed', 'The pull request has a new commit since it was approved; propose it again');
-        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts);
+        const beforeSend = argsMatchFixedScope(cfg, snap.projectName, snap.repoName) ? async () => {
+          // A pre-existing legacy action can race activation or a retarget in this repository.
+          const liveCfg = await svc.cfg(run.companyId);
+          if (!stagingLightGateOf(liveCfg).enabled) return;
+          const { value: { data: pr } } = await svc.readBookingLater(run.companyId, liveCfg, (api) => api.getPr(snap.projectId, snap.repoId, prId));
+          const live = toPrSnapshot(liveCfg.organization.name, liveCfg.organization.hostForm, {
+            ...pr, repository: { ...pr.repository, name: pr.repository?.name ?? snap.repoName,
+              project: { id: pr.repository?.project?.id ?? snap.projectId, name: pr.repository?.project?.name ?? snap.projectName } },
+          }, 0, []);
+          // The legacy action already identified the KippiOwl repository. Refuse a live fixed-scope target even if the repository list cannot be pinned.
+          if (!scopeOf(liveCfg, live, snap.repoId)) throw legacyRefusal();
+          if (live.targetRef !== row.args_redacted.target || live.repoId.toLowerCase() !== snap.repoId.toLowerCase()) {
+            throw new ToolError('state_changed', 'The pull request repository or target changed after approval.');
+          }
+        } : undefined;
+        const done = await svc.api(run.companyId, cfg, 'author').completePr(snap.projectId, snap.repoId, prId, approved, opts, beforeSend);
         const after = await current(prId);
         return { summary: `Pull request !${prId} ${done.status === 'completed' ? 'was completed' : 'completion was queued (' + done.status + ')'}.`, data: { prStatus: done.status, ...prView(after.snap, false) } };
       },

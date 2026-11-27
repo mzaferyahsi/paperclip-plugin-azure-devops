@@ -1,6 +1,6 @@
 import type { Service } from '../service.ts';
 import { TOOLS } from './catalog.ts';
-import { audit, checkRunQuota, fail, finish, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
+import { audit, checkRunQuota, fail, finish, requireRepo, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
 import { makeGatedTools, policyQueueAction } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
 import { makeTriggerTools } from './trigger.ts';
@@ -13,6 +13,8 @@ import { makeBundleTools } from './bundle.ts';
 import { makeStandingTools } from '../standing/tools.ts';
 import { armAutoComplete, cancelAutoComplete, getAutoComplete } from '../autocomplete/engine.ts';
 
+import { AUTOCOMPLETE_FIXED } from '../config.ts';
+import { inStagingLightScope, lightGateCandidate } from '../gate/staging-observation.ts';
 import { NS } from '../namespace.ts';
 
 export type Handler = (args: Record<string, unknown>, run: RunCtx) => Promise<ToolOut>;
@@ -42,12 +44,18 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
       try { limit = (await svc.cfg(ctx.companyId)).limits.maxToolCallsPerRun; } catch { /* counted with the default; the real error is raised below */ }
       checkRunQuota(ctx, svc.host.now(), limit);
       const cfg = await svc.cfg(ctx.companyId);
-      if (!roleAllowed(cfg, ctx.agentId, spec.role)) {
+      const args = params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
+      const fixed = cfg.projects.find((p) => p.name.toLowerCase() === AUTOCOMPLETE_FIXED.project);
+      const projectMatches = args.project === undefined || (typeof args.project === 'string' && fixed
+        && [fixed.name.toLowerCase(), fixed.projectId.toLowerCase()].includes(args.project.toLowerCase()));
+      const scopedProposer = name === 'ado_pr_complete_apply' && !args.actionId && projectMatches
+        && typeof args.repository === 'string' && lightGateCandidate(cfg, AUTOCOMPLETE_FIXED.project, args.repository)
+        && roleAllowed(cfg, ctx.agentId, 'author_or_operator');
+      if (!roleAllowed(cfg, ctx.agentId, spec.role) && !scopedProposer) {
         const isApprover = cfg.approval.approverAgentIds.some((x) => x.toLowerCase() === ctx.agentId.toLowerCase());
         if (spec.role === 'proposer' && isApprover) throw new ToolError('role_denied', 'You are an approver: you decide, you do not propose. Ask an operator or the pull request\'s author agent to call ado_pr_complete_apply, then decide with ado_pr_approval_post. Do not ask the board.');
         throw new ToolError('role_denied', `This agent may not use ${name} (needs the ${spec.role.replace(/_/g, ' ')} role in the Azure DevOps settings)`);
       }
-      const args = params && typeof params === 'object' && !Array.isArray(params) ? (params as Record<string, unknown>) : {};
       enteredHandler = true;
       const out = await h(args, ctx);
       svc.host.metric('ado.tool.calls', 1, { tool: name, outcome: 'ok' });
@@ -74,6 +82,16 @@ export async function settleApprovedActions(svc: Service, run: ReturnType<typeof
   for (const row of late) {
     try {
       const cfg = await svc.cfg(row.company_id);
+      const { project: projectName, repository, prId } = row.args_redacted;
+      if (row.tool === 'ado_pr_complete_apply' && typeof projectName === 'string' && typeof repository === 'string'
+          && typeof prId === 'number' && lightGateCandidate(cfg, projectName, repository)) {
+        const { project, repo } = await requireRepo(svc, row.company_id, cfg, { project: projectName, repository });
+        const snap = await svc.snapshotReadOnly(row.company_id, cfg, project, repo, prId);
+        if (await inStagingLightScope(svc, row.company_id, cfg, project, snap)) {
+          await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
+          continue;
+        }
+      }
       if (!row.issue_id || !cfg.approval.escalateToBoardOnTimeout) {
         await host.db.execute(`UPDATE ${NS}.action SET status='expired' WHERE company_id=$1 AND id=$2 AND status='awaiting_approval'`, [row.company_id, row.id]);
         if (row.issue_id) await host.issues.comment(row.company_id, row.issue_id, `The merge approval request expired: no approver decided in ${cfg.approval.approvalTimeoutMinutes} minutes. Propose it again when an approver is available.`).catch(() => {});

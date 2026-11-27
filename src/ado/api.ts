@@ -1,8 +1,12 @@
 // Typed wrappers over the REST calls the plugin makes. One place for URLs and bodies; no business rules here.
-import { AdoClient, AdoError } from './client.ts';
+import { AdoClient, AdoError, SendRefused } from './client.ts';
 import type { AdoBuild, AdoPolicyEvaluation, AdoPullRequest, AdoWorkItem } from './model.ts';
+import { normalizePath, type ChangedFilesEvidence } from '../gate/staging-policy.ts';
+import { zipEntries } from '../zip.ts';
 
 export const APPROVAL_CHECK_TYPE = '8C6F20A7-A545-4486-9777-F762FAFE0D4D';
+/** Whole-archive cap for one signed artifact download: the provenance files are ≤1 KB each, so a larger response is refused while it streams. */
+export const MAX_SIGNED_DOWNLOAD = 8 * 1024 * 1024;
 const enc = encodeURIComponent;
 export interface VariableGroupBody { id?: number; name?: string; description?: string; type?: string; variables?: Record<string, { value?: string | null; isSecret?: boolean }> }
 const git = (repo: string) => `git/repositories/${enc(repo)}`;
@@ -144,6 +148,78 @@ export class AdoApi {
     const r = await this.c.get<{ changeEntries?: Array<{ changeType?: string; item?: { path?: string; isFolder?: boolean } }> }>(`${git(repo)}/pullrequests/${prId}/iterations/${iteration}/changes`, undefined, project);
     return r.changeEntries ?? [];
   }
+  /** The whole PR diff at the current source iteration, compared with its common commit. */
+  async prChangedFiles(project: string, repo: string, prId: number, head: string): Promise<ChangedFilesEvidence> {
+    const root = `${git(repo)}/pullrequests/${prId}/iterations`;
+    const iteration = async () => {
+      const raw = record(await this.c.get(root, undefined, project));
+      const rows = strictValues(raw);
+      if (raw.count !== undefined && raw.count !== rows.length) shape();
+      let latest: { id: number; commit: string } | null = null;
+      const ids = new Set<number>();
+      for (const value of rows) {
+        const row = record(value);
+        const commit = text(record(row.sourceRefCommit).commitId).toLowerCase();
+        const id = positive(row.id);
+        if (!/^[a-f0-9]{40}$/.test(commit) || ids.has(id)) shape();
+        ids.add(id);
+        if (!latest || id > latest.id) latest = { id, commit };
+      }
+      return latest;
+    };
+    const incomplete = (reason: 'page_invalid' | 'entry_cap' | 'path_invalid'): ChangedFilesEvidence => ({ state: 'incomplete', reason });
+    try {
+      const first = await iteration();
+      const expected = head.toLowerCase();
+      if (first?.commit !== expected) return { state: 'unavailable', reason: 'iteration_mismatch' };
+
+      const paths: string[] = [];
+      const cap = 1500;
+      const pageSize = 100;
+      let skip = 0;
+      let top = pageSize;
+      // Bound the number of reads as well as the number of entries when a provider returns unusually small pages.
+      for (let pages = 0; pages < 30; pages++) {
+        const raw = await this.c.get<{ changeEntries?: unknown; nextSkip?: unknown; nextTop?: unknown; truncated?: unknown }>(
+          `${root}/${first.id}/changes`, { $compareTo: 0, $top: top, $skip: skip }, project);
+        const entries: unknown = raw?.changeEntries;
+        if (!Array.isArray(entries) || entries.length > top || (raw.truncated !== undefined && raw.truncated !== false)) return incomplete('page_invalid');
+        const seen = skip + entries.length;
+        if (seen >= cap) return incomplete('entry_cap');
+        for (const value of entries) {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return incomplete('path_invalid');
+          const entry = value as { item?: { path?: unknown }; originalPath?: unknown; changeType?: unknown };
+          const path = entry.item?.path;
+          if (typeof path !== 'string' || normalizePath(path) === null) return incomplete('path_invalid');
+          paths.push(path);
+          if (entry.originalPath !== undefined) {
+            if (typeof entry.originalPath !== 'string' || normalizePath(entry.originalPath) === null) return incomplete('path_invalid');
+            paths.push(entry.originalPath);
+          } else if (typeof entry.changeType === 'string' && /rename/i.test(entry.changeType)) {
+            return incomplete('path_invalid');
+          }
+        }
+        if (raw.nextSkip === undefined || raw.nextSkip === 0) {
+          if ((raw.nextTop !== undefined && raw.nextTop !== 0) || (raw.nextSkip === undefined && entries.length === top) || (skip > 0 && !entries.length)) return incomplete('page_invalid');
+          const last = await iteration();
+          const live = (await this.getPr(project, repo, prId)).data;
+          const liveHead = live?.lastMergeSourceCommit?.commitId?.toLowerCase();
+          if (!liveHead || !/^[a-f0-9]{40}$/.test(liveHead)) return { state: 'unavailable', reason: 'changes_unreadable' };
+          if (liveHead !== expected) return { state: 'unavailable', reason: 'head_changed' };
+          if (last?.id !== first.id || last.commit !== expected) return { state: 'unavailable', reason: 'iteration_mismatch' };
+          return { state: 'complete', paths };
+        }
+        if (!entries.length || raw.nextSkip !== seen) return incomplete('page_invalid');
+        if (raw.nextTop !== undefined && (typeof raw.nextTop !== 'number' || !Number.isSafeInteger(raw.nextTop) || raw.nextTop < 1 || raw.nextTop > 2000)) return incomplete('page_invalid');
+        skip = seen;
+        top = raw.nextTop ?? pageSize;
+      }
+      return incomplete('page_invalid');
+    } catch {
+      return { state: 'unavailable', reason: 'changes_unreadable' };
+    }
+  }
+
   async fileText(project: string, repo: string, path: string, version: string, maxBytes: number, versionType: 'commit' | 'branch' = 'commit') {
     const res = await this.c.request<string>('GET', `${git(repo)}/items`, { project, raw: true, accept: 'text/plain', query: { path, 'versionDescriptor.version': version, 'versionDescriptor.versionType': versionType, includeContent: true, $format: 'text' } });
     const text = String(res.data ?? '');
@@ -263,13 +339,32 @@ export class AdoApi {
     return r.changeCounts ? Object.values(r.changeCounts).reduce((a, b) => a + Number(b), 0) : (r.changes?.length ?? null);
   }
   async buildArtifactsRaw(project: string, buildId: number) { return list<Record<string, any>>(await this.c.get(`build/builds/${buildId}/artifacts`, undefined, project)); }
+  /**
+   * The named text files of one published (YAML `publish:`) pipeline artifact: Pipelines Artifacts Get, bound to the exact
+   * pipeline and run, then the artifact's signed zip download (Build Artifacts Get needs a `fileId` no listing provides).
+   * The signed URL is downloaded credential-free over HTTPS (Azure documents signed content as anonymous access), never
+   * redirected and bounded in size. Null when the artifact, the signed URL or the zip cannot be read, or any requested
+   * file is missing or oversized.
+   */
+  async pipelineArtifactFiles(project: string, pipelineId: number, runId: number, artifactName: string, files: readonly string[], maxBytesPerFile: number): Promise<Record<string, string> | null> {
+    positive(pipelineId); positive(runId);
+    if (files.some((f) => !f || /[\\/\r\n]/.test(f))) return null;
+    const a = await this.c.get<{ name?: string; signedContent?: { url?: string } }>(`pipelines/${pipelineId}/runs/${runId}/artifacts`, { artifactName, $expand: 'signedContent' }, project);
+    if (a?.name !== artifactName) return null;
+    const url = a.signedContent?.url ?? '';
+    if (!url) return null;
+    // A refused download (unexpected destination, redirect, too large) is a read failure, not an API error: callers fail closed.
+    const buf = await this.c.downloadAnonymous(url, MAX_SIGNED_DOWNLOAD).catch((e) => { if (e instanceof SendRefused || e instanceof AdoError) return null; throw e; });
+    if (!buf) return null;
+    return zipEntries(buf, files, maxBytesPerFile);
+  }
   /** One text file of a Container build artifact (the form PublishBuildArtifacts creates). */
   async containerFileText(containerId: number, itemPath: string, maxBytes: number) {
     const res = await this.c.request<string>('GET', `resources/Containers/${positive(containerId)}`, { raw: true, accept: 'application/octet-stream', apiVersion: '7.1-preview.4', query: { itemPath } });
     return String(res.data ?? '').slice(0, maxBytes);
   }
   async buildTimeline(project: string, buildId: number) {
-    const r = await this.c.get<{ records?: Array<{ id?: string; type?: string; name?: string; result?: string; state?: string; log?: { id?: number } }> }>(`build/builds/${buildId}/timeline`, undefined, project);
+    const r = await this.c.get<{ records?: Array<{ id?: string; type?: string; name?: string; result?: string; state?: string; parentId?: string; log?: { id?: number } }> }>(`build/builds/${buildId}/timeline`, undefined, project);
     return r.records ?? [];
   }
   async buildLog(project: string, buildId: number, logId: number, maxChars: number) {

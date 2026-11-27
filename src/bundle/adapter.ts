@@ -1,11 +1,34 @@
 // BundlePort over the real Azure DevOps API. Queueing and cancelling use the author identity only; every read uses identities.admin (design rule 6).
 import type { Config } from '../config.ts';
+import type { AdoApi } from '../ado/api.ts';
 import type { Service } from '../service.ts';
 import { identityId } from '../tools/common.ts';
 import type { BundlePort } from './engine.ts';
 import { ARTIFACT, BRANCH, parseRunReadback } from './model.ts';
 
 const FILES = ['image-reference.txt', 'source-commit.txt', 'build-id.txt'];
+export const PROVENANCE_FILES = FILES;
+
+/** Text files of one build artifact, Container (PublishBuildArtifacts) or Pipeline (YAML `publish:` step). Null when absent, duplicated, unknown type or malformed data. `pipelineId` is the definition that produced the run; a Pipeline artifact is read bound to the exact pipeline + run. */
+export async function containerArtifactFiles(api: AdoApi, project: string, buildId: number, artifact: string, files: readonly string[], pipelineId?: number): Promise<Record<string, string> | null> {
+  const arts = await api.buildArtifactsRaw(project, buildId);
+  const mine = arts.filter((a) => a?.name === artifact);
+  if (mine.length !== 1) return null; // none, or two with one name: refused by the caller as missing
+  const a = mine[0]!; const data = String(a.resource?.data ?? '');
+  const type = String(a.resource?.type ?? '');
+  const out: Record<string, string> = {};
+  if (type === 'Container') {
+    const m = /^#\/(\d{1,15})\//.exec(data);
+    if (!m) return null;
+    for (const f of files) out[f] = await api.containerFileText(Number(m[1]), `${artifact}/${f}`, 1000);
+    return out;
+  }
+  if (type === 'Pipeline' || type === 'PipelineArtifact') { // the `publish` step format (Azure's publishing agent uses `PipelineArtifact`): the artifact is read bound to the exact pipeline + run
+    if (!pipelineId) return null;
+    return api.pipelineArtifactFiles(project, pipelineId, buildId, artifact, files, 1000);
+  }
+  return null;
+}
 
 export function projectOfBundle(cfg: Config) {
   const rb = cfg.platformAdmin.deployApproval.releaseBundle;
@@ -38,17 +61,7 @@ export function makePort(svc: Service, companyId: string, cfg: Config): BundlePo
     async queue(pipelineId, commit, params) { const r = await author().queueRun(project.projectId, pipelineId, BRANCH, params, commit); return { id: r.id }; },
     async run(runId) { try { return parseRunReadback(await admin().getBuildRaw(project.name, runId)); } catch (e) { if ((e as { code?: string })?.code === 'not_found_or_forbidden') return null; throw e; } },
     async listRuns(pipelineId, minTimeIso) { return (await admin().buildsRaw(project.name, { definition: pipelineId, minTime: minTimeIso, top: 50 })).map((b) => parseRunReadback(b)); },
-    async provenance(buildId) {
-      const arts = await admin().buildArtifactsRaw(project.name, buildId);
-      const mine = arts.filter((a) => a?.name === ARTIFACT);
-      if (mine.length !== 1) return null; // none, or two with one name: refused by the caller as missing
-      const a = mine[0]!; const data = String(a.resource?.data ?? '');
-      const m = /^#\/(\d{1,15})\//.exec(data);
-      if (a.resource?.type !== 'Container' || !m) return null;
-      const out: Record<string, string> = {};
-      for (const f of FILES) out[f] = await admin().containerFileText(Number(m[1]), `${ARTIFACT}/${f}`, 1000);
-      return out;
-    },
+    async provenance(buildId) { return containerArtifactFiles(admin(), project.name, buildId, ARTIFACT, FILES); },
     async pendingAtApproval(runId) {
       const pending = await admin().pipelineApprovals(project.name, { state: 'pending' });
       if (!pending.some((a) => a.owner.id === runId)) return false;

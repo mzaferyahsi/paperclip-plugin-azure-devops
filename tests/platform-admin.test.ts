@@ -133,5 +133,5 @@ test('sentinel secret never appears in errors or logs, including a rejected cred
 });
 
 test('migration history includes only the additive migrations (release verdict, approval status, bundle, standing policy, auto-complete)', () => {
-  assert.deepEqual(readdirSync(new URL('../migrations/', import.meta.url)).sort(), ['001_init.sql', '002_approval.sql', '003_approver_user_text.sql', '004_release_verdict.sql', '005_env_approval_status.sql', '006_release_bundle.sql', '007_standing_policy.sql', '008_autocomplete.sql']);
+  assert.deepEqual(readdirSync(new URL('../migrations/', import.meta.url)).sort(), ['001_init.sql', '002_approval.sql', '003_approver_user_text.sql', '004_release_verdict.sql', '005_env_approval_status.sql', '006_release_bundle.sql', '007_standing_policy.sql', '008_autocomplete.sql', '009_effect_owner_outcome.sql']);
 });

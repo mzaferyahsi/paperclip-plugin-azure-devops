@@ -34,12 +34,12 @@ async function bindTo(call: Call, companyId: string, p: ProfileRow, targetType: 
  * the plugin itself still enforces author/reviewer/operator roles on every call.
  * roles: one profile per role with exactly that role's tools, bound agent by agent.
  */
-export async function applyToolProfiles(call: Call, companyId: string, roles: Record<Role, string[]>, tools: ToolLite[], scope: ToolScope = 'company'): Promise<ApplyResult> {
+export async function applyToolProfiles(call: Call, companyId: string, roles: Record<Role, string[]>, tools: ToolLite[], scope: ToolScope = 'company', stagingLightGate = false): Promise<ApplyResult> {
   const res: ApplyResult = { created: [], updated: [], bound: 0, unbound: 0 };
   const list = async () => ((await call('GET', `/companies/${enc(companyId)}/tools/profiles`)) as { profiles: ProfileRow[] }).profiles;
   let profiles = await list();
   if (scope === 'company') await ensureProfile(call, companyId, profiles, ALL_PROFILE_KEY, ALL_PROFILE_NAME, tools.map((t) => fullToolName(t.name)), res);
-  else for (const role of ROLES) await ensureProfile(call, companyId, profiles, PROFILE_KEYS[role], PROFILE_NAMES[role], toolsForRole(tools, role), res);
+  else for (const role of ROLES) await ensureProfile(call, companyId, profiles, PROFILE_KEYS[role], PROFILE_NAMES[role], toolsForRole(tools, role, stagingLightGate), res);
   profiles = await list();
   const all = profiles.find((p) => p.profileKey === ALL_PROFILE_KEY);
   if (scope === 'company') {

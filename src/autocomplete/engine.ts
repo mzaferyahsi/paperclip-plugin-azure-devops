@@ -14,7 +14,7 @@
 //     answer (completed at H0) makes the request applied; a queued answer is acknowledged only, since no provider evidence ties a queued operation to the
 //     completion that follows. A readback waits for the answer of an in-flight call within a window, and otherwise reports a completion at H0 as
 //     completed_unattributed.
-import { AUTOCOMPLETE_FIXED, autoCompleteOf, type Config, type ProjectConfig } from '../config.ts';
+import { AUTOCOMPLETE_FIXED, autoCompleteOf, stagingLightGateOf, type Config, type ProjectConfig } from '../config.ts';
 import type { Host } from '../host.ts';
 import type { Service } from '../service.ts';
 import { AdoError, SendRefused } from '../ado/client.ts';
@@ -24,6 +24,9 @@ import { audit, auditRequired, isAuthorAgent, ToolError, type RunCtx, type ToolO
 import { completionProblems } from '../tools/gate.ts';
 import { latestVerdicts, type VerdictFact } from '../tools/approval.ts';
 import { argsScopeRefusal, readiness, RESOLVED_THREAD_STATUSES, RETIRING_CODES, scopeRefusal, utcDayBounds, type ReadyFacts, type Readiness } from './model.ts';
+import { scopeOf } from './scope.ts';
+import { independentVerdicts, observeChangedFiles, stagingPolicyDetails } from '../gate/staging-observation.ts';
+import { requiredFunctions, type ChangedFilesEvidence, type StagingPolicy } from '../gate/staging-policy.ts';
 import { AutoCompleteStore, type RequestRow } from './store.ts';
 import type { LinkRow } from '../store.ts';
 import type { TargetControl } from './target-control.ts';
@@ -32,7 +35,7 @@ type A = Record<string, unknown>;
 type PrSnap = NonNullable<Awaited<ReturnType<Service['snapshotReadOnly']>>>;
 type ThreadFact = { status: string | null; comments: Array<{ commentType: string | null }> };
 /** A refusal of the send guard. `release` false: the request is no longer this claim, so nothing is given back. `terminal`: the request is retired, else armed again. */
-interface Refusal { code: string; terminal: boolean; release: boolean; reasons: string[]; to?: 'failed' }
+interface Refusal { code: string; terminal: boolean; release: boolean; reasons: string[]; to?: 'failed'; evaluation?: Record<string, unknown> }
 
 export const AUTOCOMPLETE_ACTIONS = { arm: 'ado_pr_autocomplete_arm_apply', cancel: 'ado_pr_autocomplete_cancel_apply', get: 'ado_pr_autocomplete_get' } as const;
 const REPO = AUTOCOMPLETE_FIXED.repository;
@@ -59,10 +62,6 @@ export function fixedProject(cfg: Config): ProjectConfig | undefined {
 /** The route sends a completion only when the settings switch it on AND the target basis is active. Read again at every decision point. */
 function routeOn(cfg: Config, control: TargetControl): boolean {
   return autoCompleteOf(cfg).enabled && control.active;
-}
-
-function scopeOf(cfg: Config, snap: PrSnap, pinnedRepoId: string | null): string | null {
-  return scopeRefusal({ org: cfg.organization.name, projectName: snap.projectName, repoName: snap.repoName, repoId: snap.repoId, pinnedRepoId, targetRef: snap.targetRef, sourceRef: snap.sourceRef, forked: !!snap.forked });
 }
 
 /**
@@ -100,7 +99,7 @@ function blockingThreads(list: ThreadFact[]): number {
 }
 
 /** Everything the rules read, from live state, read only: no provider write and no automatic heal. Read failures become null or false (fail closed). */
-interface Observed { snap: PrSnap; links: LinkRow[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
+interface Observed { snap: PrSnap; evidence?: ChangedFilesEvidence; links: LinkRow[]; problems: string[]; verdicts: VerdictFact[]; threads: number | null; labels: string[] | null; policiesReadable: boolean; issue: { status: string; assigneeAgentId: string | null } | null }
 async function observe(svc: Service, host: Host, companyId: string, cfg: Config, project: ProjectConfig, row: RequestRow): Promise<Observed | null> {
   const snap = await svc.snapshotReadOnly(companyId, cfg, project, REPO, row.pr_id).catch((e: unknown) => {
     if ((e as { code?: string })?.code === 'repo_not_in_scope') return null;
@@ -118,7 +117,10 @@ async function observe(svc: Service, host: Host, companyId: string, cfg: Config,
   const issueRef = row.issue_id ? await host.issues.get(companyId, row.issue_id).catch(() => null) : null;
   const issue = issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null;
   const problems = completionProblems(snap, cfg.review.publishStatus, cfg.review.statusGenre, cfg.review.statusName);
-  return { snap, links, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
+  const evidence = stagingLightGateOf(cfg).enabled && !scopeOf(cfg, snap, row.repo_id)
+    ? await observeChangedFiles(svc, companyId, cfg, snap)
+    : undefined;
+  return { snap, evidence, links, problems, verdicts, threads, labels, policiesReadable: evals !== null, issue };
 }
 
 /**
@@ -139,24 +141,36 @@ function authorityOf(cfg: Config, caller: string, links: LinkRow[], issueId: str
   return { authorized: operator || (proposer && author), linked: !!binding };
 }
 
-function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean }): ReadyFacts {
-  const ac = autoCompleteOf(cfg);
+function policyOf(cfg: Config, row: RequestRow, o: Observed): StagingPolicy {
+  return requiredFunctions(!scopeOf(cfg, o.snap, row.repo_id), o.evidence, stagingLightGateOf(cfg), autoCompleteOf(cfg).requiredVerdictFunctions);
+}
+
+function readyOf(cfg: Config, row: RequestRow, o: Observed, nowMs: number, cap: { used: number; max: number; check: boolean },
+  policy = policyOf(cfg, row, o)): ReadyFacts & { policy: StagingPolicy } {
   const auth = authorityOf(cfg, row.armed_by_agent_id, o.links, row.issue_id);
+  const light = policy.state !== 'legacy';
+  const completionProblems = light && !o.snap.policies.some((p) => p.blocking && /build/i.test(p.name) && p.status === 'approved')
+    ? [...o.problems, 'no blocking Build policy is approved on the target branch']
+    : o.problems;
   return {
     nowMs, expiresAtMs: ms(row.expires_at), armedHead: row.head_commit.toLowerCase(), headNow: o.snap.lastMergeSourceCommit,
-    completionProblems: o.problems, verdicts: o.verdicts, approval: cfg.approval, requiredFunctions: ac.requiredVerdictFunctions, armedBy: row.armed_by_agent_id,
+    completionProblems, verdicts: light ? independentVerdicts(o.verdicts, o.links, row.armed_by_agent_id) : o.verdicts,
+    approval: cfg.approval, requiredFunctions: policy.required, armedBy: row.armed_by_agent_id,
+    evidenceUnavailable: policy.state === 'incomplete' || policy.state === 'unavailable',
+    evidenceHeadMoved: o.evidence?.state === 'unavailable' && o.evidence.reason === 'head_changed', policy,
     threads: o.threads, labels: o.labels, issue: o.issue, authorized: auth.authorized, linked: auth.linked, policiesReadable: o.policiesReadable,
     dailyUsed: cap.used, dailyMax: cap.max, capCheck: cap.check,
   };
 }
 
 /** What a receipt, an audit row and get show: names and ids, neutralized, never free text from Azure DevOps beyond these. */
-function evaluationOf(o: Observed, r: Readiness, cap: { used: number; max: number }): Record<string, unknown> {
+function evaluationOf(o: Observed, policy: StagingPolicy, r: Readiness, cap: { used: number; max: number }): Record<string, unknown> {
   return {
     head: shortHead(o.snap.lastMergeSourceCommit), status: o.snap.status, draft: o.snap.isDraft,
     policies: o.snap.policies.map((p) => ({ name: neutralize(p.name).slice(0, 60), status: p.status, blocking: p.blocking })),
     verdicts: o.verdicts.map((v) => ({ function: v.fn, by: v.agentId, vote: v.vote })),
     threads: o.threads, hold: o.labels === null ? null : o.labels.some((x) => lc(x) === 'hold'), issue: o.issue?.status ?? null,
+    ...(policy.state !== 'legacy' ? { requiredFunctions: policy.required, classification: stagingPolicyDetails(policy) } : {}),
     daily: cap, ready: r.ok, code: r.code, reasons: r.reasons.map((x) => neutralize(x).slice(0, 200)).slice(0, 20),
   };
 }
@@ -205,14 +219,18 @@ export async function armAutoComplete(svc: Service, host: Host, run: RunCtx, a: 
   if (snap.status !== 'active') return refuse('not_active', issue.id, `The pull request is ${snap.status}, so there is nothing to complete.`);
   const head = snap.lastMergeSourceCommit.toLowerCase();
   if (!/^[0-9a-f]{40}$/.test(head)) return refuse('head_unknown', issue.id, 'The pull request head could not be read.');
+  const light = stagingLightGateOf(cfg);
+  const evidence = light.enabled ? await observeChangedFiles(svc, run.companyId, cfg, snap) : undefined;
+  const policy = requiredFunctions(true, evidence, light, ac.requiredVerdictFunctions);
   const now = host.now();
   const requestId = host.uuid();
   const expiresAt = iso(now + ac.armTtlMinutes * 60_000);
   const inserted = await new AutoCompleteStore(host.db).insertArmed({ id: requestId, companyId: run.companyId, org: cfg.organization.name, projectId: snap.projectId, repoId: snap.repoId, repoName: REPO, prId, head, targetRef: snap.targetRef, armedBy: caller, issueId: issue.id, armedAt: iso(now), expiresAt });
   if (inserted === 'already_armed') return refuse('already_armed', issue.id, 'A completion is already armed or being applied for this pull request. Cancel it, or wait for its result.');
-  await audit(svc, host, run, AUTOCOMPLETE_ACTIONS.arm, { prId, repository: snap.repoName, project: snap.projectName, head: shortHead(head) }, 'armed', issue.id, { requestId, expiresAt, requiredVerdictFunctions: ac.requiredVerdictFunctions });
-  await receipt(host, run.companyId, issue.id, `Auto-complete armed for ${snap.repoName} !${prId} at \`${shortHead(head)}\` (until ${expiresAt}). The plugin completes it only when every gate holds on that exact head: blocking policies approved, a ${ac.requiredVerdictFunctions.join(' and ')} verdict on this head from another agent, no active threads, no hold. A new push retires it.`);
-  return { content: `Auto-complete armed for !${prId} at ${shortHead(head)}. It completes on a later check, never now, and only while every gate holds.`, data: { requestId, prId, state: 'armed', head, expiresAt, requiredVerdictFunctions: ac.requiredVerdictFunctions } };
+  const gate = { requiredVerdictFunctions: policy.required, ...(light.enabled ? { classification: stagingPolicyDetails(policy) } : {}) };
+  await audit(svc, host, run, AUTOCOMPLETE_ACTIONS.arm, { prId, repository: snap.repoName, project: snap.projectName, head: shortHead(head) }, 'armed', issue.id, { requestId, expiresAt, ...gate });
+  await receipt(host, run.companyId, issue.id, `Auto-complete armed for ${snap.repoName} !${prId} at \`${shortHead(head)}\` (until ${expiresAt}). The plugin completes it only when every gate holds on that exact head: blocking policies approved, a ${policy.required.join(' and ')} verdict on this head from another agent, no active threads, no hold. A new push retires it.`);
+  return { content: `Auto-complete armed for !${prId} at ${shortHead(head)}. It completes on a later check, never now, and only while every gate holds.`, data: { requestId, prId, state: 'armed', head, expiresAt, ...gate } };
 }
 
 /** The hold: armed -> cancelled, one conditional UPDATE. After the claim the request is being applied, so the cancel is reported too late and audited. */
@@ -283,8 +301,8 @@ export async function settleAutoComplete(svc: Service, host: Host, companyId: st
 /**
  * A send-guard decision over the mutable facts, read after the provider and issue observation `o`. Read-only: it writes nothing, and the applying audit records
  * the evaluation it returns. The order is fixed: the link to the bound issue and the bound issue first, then the configuration, the stored claim (the same
- * claim, not dispatched), the scope, the clock and the daily reservation. A change made during the reads above is seen by the reads below it. Returns the
- * refusal, or the evaluation that authorizes the call.
+ * claim, not dispatched), the scope, the clock, the daily reservation and the light-gate verdicts. Changes during earlier reads are visible to later reads.
+ * Returns the refusal or the evaluation that authorizes the call.
  */
 async function decideAt(svc: Service, host: Host, companyId: string, row: RequestRow, day: string, claimedAt: string, store: AutoCompleteStore,
   o: Observed): Promise<{ refusal: Refusal | null; evaluation: Record<string, unknown> | null }> {
@@ -311,11 +329,16 @@ async function decideAt(svc: Service, host: Host, companyId: string, row: Reques
   const used = await store.claimedOn(companyId, day);
   if (used < 1) return refuse('reservation_lost', true, 'the daily slot of this claim is no longer counted');
   const cap = { used, max: autoCompleteOf(after).maxCompletionsPerDay };
-  const final: Observed = { ...o, links, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
-  const r = readiness(readyOf(after, cur, final, nowMs, { ...cap, check: false }));
-  const evaluation = evaluationOf(final, r, cap);
+  const policy = policyOf(after, cur, o);
+  // A same-head veto can arrive while changed files are being read or the applying audit is being written.
+  const verdicts = policy.state === 'legacy' ? o.verdicts
+    : latestVerdicts(await svc.store.verdictsFor(companyId, o.snap.projectId, o.snap.repoId, cur.pr_id, cur.head_commit));
+  const final: Observed = { ...o, verdicts, links, issue: issueRef ? { status: issueRef.status, assigneeAgentId: issueRef.assigneeAgentId } : null };
+  const facts = readyOf(after, cur, final, nowMs, { ...cap, check: false }, policy);
+  const r = readiness(facts);
+  const evaluation = evaluationOf(final, facts.policy, r, cap);
   if (r.ok) return { refusal: null, evaluation };
-  return { refusal: { code: r.code ?? 'not_ready', terminal: !!r.code && RETIRING_CODES.has(r.code), release: true, reasons: r.reasons }, evaluation };
+  return { refusal: { code: r.code ?? 'not_ready', terminal: !!r.code && RETIRING_CODES.has(r.code), release: true, reasons: r.reasons, evaluation }, evaluation };
 }
 
 /**
@@ -360,12 +383,13 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
   if (o.snap.status !== 'active') return retire('not_active', `the pull request is ${o.snap.status}`);
   const bounds = utcDayBounds(nowMs);
   const cap = { used: await store.claimedOn(companyId, bounds.day), max: ac.maxCompletionsPerDay };
-  const first = readiness(readyOf(cfg, row, o, nowMs, { ...cap, check: true }));
+  const facts = readyOf(cfg, row, o, nowMs, { ...cap, check: true });
+  const first = readiness(facts);
   if (!first.ok) {
     if (first.code && RETIRING_CODES.has(first.code)) return retire(first.code, first.reasons.join('; '));
-    const ev = evaluationOf(o, first, cap);
+    const ev = evaluationOf(o, facts.policy, first, cap);
     await store.setEvaluation(companyId, row.id, nowIso, first.code, ev, ['armed']);
-    if (row.reason_code !== first.code) await audit(svc, host, runCtx, 'autocomplete:not_ready', target(row), first.code ?? 'not_ready', row.issue_id, { reasons: ev.reasons });
+    if (row.reason_code !== first.code) await audit(svc, host, runCtx, 'autocomplete:not_ready', target(row), first.code ?? 'not_ready', row.issue_id, { reasons: ev.reasons, ...(ev.classification ? { classification: ev.classification, requiredFunctions: ev.requiredFunctions } : {}) });
     return false;
   }
   // The claim: one statement takes the request and its daily slot. A loser, or a full day, changes nothing.
@@ -414,8 +438,8 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
       throw refuse({ code: 'applying_audit_unwritten', terminal: true, release: true, reasons: [String((e as Error)?.message ?? e).slice(0, 200)], to: 'failed' });
     }
     await store.setEvaluation(companyId, row.id, iso(host.now()), null, evaluation, ['applying']);
-    // 3. The last check, after the audit and the evaluation writes, which take database time. The mutable authority, the claim, its expiry and its UTC day are
-    //    read again. A failing condition is recorded as unsent; the applying row stays as the record of what was decided.
+    // 3. The last check, after the audit and the evaluation writes. Read the mutable authority, claim, clock and light-gate verdicts again.
+    //    A failing condition is recorded as unsent; the applying row stays as the record of what was decided.
     const last = await decideAt(svc, host, companyId, row, bounds.day, nowIso, store, o).catch((e: unknown) => ({ refusal: unreadable(e), evaluation: null }));
     if (last.refusal || !last.evaluation) throw refuse(last.refusal ?? unreadable(new Error('no evaluation')));
     // 4. The dispatch mark, conditioned in its own statement on the same claim, its expiry at this instant and the reserved UTC day.
@@ -456,9 +480,10 @@ async function settleArmed(svc: Service, host: Host, companyId: string, cfg: Con
     if (r && !r.release) return true;
     const to: 'armed' | 'retired' | 'failed' = r?.to ?? (r?.terminal ? 'retired' : 'armed');
     const code = r ? r.code : `unsent:${e instanceof AdoError ? e.code : 'error'}`;
+    if (r?.evaluation?.classification) await store.setEvaluation(companyId, row.id, iso(host.now()), code, r.evaluation, ['applying']);
     const moved = await store.releaseUndispatched(companyId, row.id, iso(host.now()), to, code, bounds.day);
     if (moved) {
-      await audit(svc, host, runCtx, 'autocomplete:not_sent', target(row), `not_sent:${code}`, row.issue_id, { stage: 'send_guard', reasons: (r?.reasons ?? []).map((x) => neutralize(x).slice(0, 200)).slice(0, 10) });
+      await audit(svc, host, runCtx, 'autocomplete:not_sent', target(row), `not_sent:${code}`, row.issue_id, { stage: 'send_guard', reasons: (r?.reasons ?? []).map((x) => neutralize(x).slice(0, 200)).slice(0, 10), ...(r?.evaluation?.classification ? { classification: r.evaluation.classification, requiredFunctions: r.evaluation.requiredFunctions } : {}) });
       if (to === 'retired') await receipt(host, companyId, row.issue_id, `Auto-complete for ${REPO} !${row.pr_id} at \`${shortHead(row.head_commit)}\` is retired (${code}). Nothing was completed.`);
     }
     return true;

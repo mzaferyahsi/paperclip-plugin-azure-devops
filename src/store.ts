@@ -156,9 +156,21 @@ export class Store {
     return r ? { state: r.state, agentId: r.agent_id, at: iso(r.at) ?? '' } : null;
   }
 
-  /** True the first time a key is seen for the company. All idempotent side effects go through this. */
-  async once(companyId: string, key: string, nowIso: string): Promise<boolean> {
-    return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING`, [companyId, key, nowIso])).rowCount > 0;
+  /** True the first time a key is seen for the company. All idempotent side effects go through this. `owner` names the subsystem that holds the claim. */
+  async once(companyId: string, key: string, nowIso: string, owner = '', outcome = ''): Promise<boolean> {
+    return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [companyId, key, nowIso, owner, outcome])).rowCount > 0;
+  }
+  /** The full effect row for a key, or null. The pipeline-event notifier reconciles on the persisted outcome and issue id, not on mutable issue fields. */
+  async effectOf(companyId: string, key: string): Promise<{ at: string; owner: string; outcome: string; issueId: string | null } | null> {
+    const r = await this.db.query<{ at: Date | string; owner: string; outcome: string; issue_id: string | null }>(`SELECT at,owner,outcome,issue_id FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key]);
+    return r[0] ? { at: iso(r[0].at) ?? '', owner: r[0].owner, outcome: r[0].outcome, issueId: r[0].issue_id } : null;
+  }
+  /** Persists the outcome of a claim (and the confirmed issue id) on the exact key. Fenced (ALRAA-3167 review 5): the
+   * write applies only when the row is still owned by this attempt (`owner`) and not yet confirmed (`created` is
+   * terminal). Returns false when it was refused — a late completion from a superseded attempt can never overwrite the
+   * claim of the attempt that now owns the effect, and a confirmed effect can never be re-pointed or released. */
+  async noteEffect(companyId: string, key: string, outcome: string, issueId: string | undefined, owner: string): Promise<boolean> {
+    return (await this.db.execute(`UPDATE ${NS}.effect SET outcome=$3, issue_id=$4 WHERE company_id=$1 AND effect_key=$2 AND owner=$5 AND outcome <> 'created'`, [companyId, key, outcome, issueId ?? null, owner])).rowCount > 0;
   }
   /** The time (ISO) a key was recorded for the company, or null. Does not record anything. */
   async storedAt(companyId: string, key: string): Promise<string | null> {
@@ -170,6 +182,16 @@ export class Store {
     return (await this.db.query<{ one: number }>(`SELECT 1 AS one FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key])).length > 0;
   }
   async forget(companyId: string, key: string): Promise<void> { await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2`, [companyId, key]); }
+  /** Release an unconfirmed claim only if its timestamp and owner both match. */
+  async forgetIfAt(companyId: string, key: string, atIso: string, owner: string): Promise<boolean> {
+    return (await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND at=$3::timestamptz AND owner=$4 AND outcome <> 'created' RETURNING effect_key`, [companyId, key, atIso, owner])).rowCount > 0;
+  }
+  /** Atomic stale-claim takeover (review 6): the row is deleted only while it is still exactly `claimed`, with the
+   * previously read timestamp and owner. A concurrent transition to `create_sent` (or `created`) fails the delete, so a
+   * takeover can never remove a claim whose create is in flight or committed. */
+  async takeoverClaim(companyId: string, key: string, atIso: string, owner: string): Promise<boolean> {
+    return (await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 AND at=$3::timestamptz AND owner=$4 AND outcome='claimed' RETURNING effect_key`, [companyId, key, atIso, owner])).rowCount > 0;
+  }
   /** Forgets every key that starts with `prefix` and is not in `keep`. One statement; an empty `keep` forgets all of them. */
   async forgetPrefixExcept(companyId: string, prefix: string, keep: readonly string[]): Promise<void> {
     await this.db.execute(`DELETE FROM ${NS}.effect WHERE company_id=$1 AND left(effect_key, length($2::text))=$2::text AND NOT (effect_key = ANY($3::text[]))`, [companyId, prefix, pgTextArray(keep)]);

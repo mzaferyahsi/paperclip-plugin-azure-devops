@@ -89,7 +89,13 @@ An operator sets who may do what. A tool answers `role_denied` when you lack the
 2. `ado_pr_review_post` with the `iteration` you read. If the pull request changed meanwhile you get `pr_changed`: read again. You cannot review a pull request you authored or one opened by the reviewer identity.
 3. Votes: 10 approved, 5 approved with suggestions, 0 no vote, -5 waiting for the author, -10 rejected.
 
-## Approval flow (when the company uses approvers)
+## Staging light gate (KippiOwl main, when enabled)
+
+Read `ado_pr_approval_get { prId, repository }` for the current head, classification and required verdict functions. TechLead always posts an exact-head verdict through `ado_pr_review_post`. Security does the same when the classification is sensitive, incomplete or unavailable. QA checks the deployed staging build.
+
+The recorded author on the exact linked issue, if configured as an auto-complete proposer, or an operator may arm through `ado_pr_autocomplete_arm_apply` or `ado_pr_complete_apply`. Both return `armed` and use the same worker check of the exact head, verdicts, policies, holds and threads. Read `ado_pr_autocomplete_get` for the result. For `evidence_unavailable`, the request waits for the Security verdict or complete evidence on that head. The completion route requires scoped auto-complete to be enabled.
+
+## Approval flow (when the company uses approvers for this PR)
 
 The settings say who approves merges. In **board** mode a person confirms on the issue. In **approvers** mode the organisation decides and the plugin checks the facts itself:
 
@@ -110,7 +116,7 @@ From plugin 0.17.4, once that version is installed, the plugin also does this re
 
 ## Completing and pipelines
 
-`ado_pr_complete_apply` and protected pipeline runs have two phases. Phase 1 (no `actionId`) checks the pull request and asks a person on the issue. Wait. **Protected pipeline runs** (a protected pipeline, or a run on a protected branch) are decided by another approver agent when the company uses approver mode: give a `reason`, then wait. An approver reads `ado_pr_approval_get { actionId }` (project, pipeline, branch, reason) and decides with `ado_pr_approval_post { actionId, decision, reason }`; no `headCommit` is needed for a run. You cannot approve a run you proposed. If no other approver is allowed to decide, the board gets a card instead. Abandoning a pull request always needs a person. After the person approves, the plugin applies the action itself and comments the result on the issue; you only need to call again with the `actionId` if it has not appeared after a few minutes. Branch policies still apply; there is no way to bypass them. Do not ask for one.
+Outside the enabled light-gate scope, `ado_pr_complete_apply` uses two phases. Protected pipeline runs also use two phases. Phase 1 (no `actionId`) checks the pull request and asks a person on the issue. Wait. **Protected pipeline runs** (a protected pipeline, or a run on a protected branch) are decided by another approver agent when the company uses approver mode: give a `reason`, then wait. An approver reads `ado_pr_approval_get { actionId }` (project, pipeline, branch, reason) and decides with `ado_pr_approval_post { actionId, decision, reason }`; no `headCommit` is needed for a run. You cannot approve a run you proposed. If no other approver is allowed to decide, the board gets a card instead. Abandoning a pull request always needs a person. After the person approves, the plugin applies the action itself and comments the result on the issue; you only need to call again with the `actionId` if it has not appeared after a few minutes. Branch policies still apply; there is no way to bypass them. Do not ask for one.
 
 ## No native `ado_*` tools in your session? (opencode agents)
 

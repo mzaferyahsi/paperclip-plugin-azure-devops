@@ -10,7 +10,7 @@ An author agent, or an operator, arms **one** completion for **one** exact head 
 
 A new push retires the armed request. Re-arming at the new head is the only way forward. An old verdict never covers a new head.
 
-Out of scope, always: any other repository, project, organisation or target branch; forks; production; `ado_pr_complete_apply` and every other tool; secrets, grants, service connections and spend.
+The same scope applies to the [staging light gate](staging-light-gate.md), which adds a cardless `ado_pr_complete_apply` entry point when enabled.
 
 ## The fixed scope
 
@@ -40,7 +40,7 @@ All keys live under `platformAdmin.autoComplete`. Unknown keys are refused. The 
 | --- | --- |
 | `enabled` | Master switch. `false` (the default). `true` enables the route for the fixed scope; the validator checks the scope and the agents. Switching it off retires armed requests at the next observation. |
 | `proposerAgentIds` | Author agents allowed to arm (one to ten). Each must be an author or operator agent, and not a reviewer or an approver. Operators may always arm. |
-| `requiredVerdictFunctions` | Default `["security"]`. Must contain `security`, and each function must have a verdict agent in `approval.verdictFunctions`. |
+| `requiredVerdictFunctions` | Default `["security"]`. The legacy rule requires `security` while the staging light gate is off. Each listed function must have a verdict agent in `approval.verdictFunctions`. With the light gate on, exact-head changed-file evidence determines whether Security is required in addition to TechLead. |
 | `armTtlMinutes` | Default 1440, range 15 to 4320. An armed request expires after this. |
 | `maxCompletionsPerDay` | Default 10, range 1 to 20. Daily slots of one UTC day, reserved per company (see below). |
 | `mergeStrategy` | `squash` (default) or `noFastForward`. |
@@ -54,17 +54,18 @@ A saved `targetRetargetingOffVerified` key is refused by the strict parser: an a
 2. The pull request is active, not a draft, merge status `succeeded`, and not `completed` or `abandoned` by anyone else.
 3. The head equals the armed head H0. A different head retires the request (`head_changed`).
 4. Every blocking policy is approved, and no reviewer votes -5 or lower (the existing completion gate). The policy list that decides readiness is **one validated read**, and the audit records that same list. The policy evaluations must be readable and well formed; otherwise `policies_unreadable`.
-5. Each required verdict function has a qualifying verdict **on H0** in the plugin ledger, from an agent other than the arming agent, with no later -5 from that agent.
+5. With the staging light gate enabled, the worker requires an approved blocking Build policy, excludes PR authors from the qualifying verdicts, and re-reads the changed files to determine the required functions. Each required verdict function has a qualifying verdict **on H0** in the plugin ledger, from an agent other than the arming agent, with no later -5 from that agent.
 6. No active or pending non-system review thread. A thread in a status that does not resolve it (including an unknown or missing status) counts. A thread whose comment list is missing is unreadable, never an empty thread. Threads that cannot be read, or are malformed, are not ready.
 7. No hold: no cancel (the request is `cancelled`), no `hold` label on the pull request (a label that cannot be read or is malformed is not ready), and the bound issue is still in progress or in review, assigned to the arming agent (not cancelled, blocked or done).
 8. Authority, through the **binding**: the pull request has one **exact** link to the bound issue (a title-inferred link is never a binding). An author arm needs that same link to name the arming agent as the author; an operator arm needs the exact link. Otherwise `authority_revoked` or `unlinked`.
 9. The daily cap of the UTC day is not reached, and the request has not expired.
 
-A not-ready result keeps the request armed and records the evaluation. It is retried on each observation. These codes retire a request: `head_changed`, `expired`, `disabled`, `out_of_scope`, `not_active`, `authority_revoked`, `unlinked`. The others (`not_ready`, `verdict_missing`, `threads_active`, `threads_unreadable`, `policies_unreadable`, `hold`, `hold_unreadable`, `daily_cap`, `paused`, `day_rolled`, `guard_unreadable`) keep it armed.
+A not-ready result keeps the request armed and records the evaluation. It is retried on each observation. These codes retire a request: `head_changed`, `expired`, `disabled`, `out_of_scope`, `not_active`, `authority_revoked`, `unlinked`. The others (`not_ready`, `verdict_missing`, `evidence_unavailable`, `threads_active`, `threads_unreadable`, `policies_unreadable`, `hold`, `hold_unreadable`, `daily_cap`, `paused`, `day_rolled`, `guard_unreadable`) keep it armed.
 
 ## Arm, hold and read
 
 - `ado_pr_autocomplete_arm_apply { prId, repository, project?, issueId?, reason? }`: author of that pull request, through the exact link to the issue (listed in `proposerAgentIds`), or operator. The issue must be yours, in progress or in review. Admission reads only: a read-only snapshot and the plugin ledger, so a refused arm writes nothing to Azure DevOps. Refusals: `disabled`, `target_withdrawn`, `out_of_scope`, `role_denied`, `no_bound_issue`, `not_active`, `already_armed`. Nothing is completed inline.
+- `ado_pr_complete_apply { prId, repository, project?, issueId? }`: with the light gate enabled in this fixed scope, uses the same arm route and returns `armed`. Without scoped auto-complete enabled it returns `not_enabled`.
 - `ado_pr_autocomplete_cancel_apply { prId, repository, reason }`: the hold. Operator, author, reviewer or approver agents. Effective at once while the request is armed. During the apply, or when the request is uncertain, it returns `cancel_too_late`, which is audited. Nothing in this build reconciles an in-flight or uncertain completion by hand.
 - `ado_pr_autocomplete_get { prId, repository }`: the newest request, its state, armed head, expiry, the last evaluation and the merge commit when applied. Operators, authors and reviewers only.
 

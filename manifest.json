@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.17.7",
+  "version": "0.18.0",
   "minimumHostVersion": "2026.1012.0",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",
@@ -348,6 +348,25 @@
               }
             }
           },
+          "stagingLightGate": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false
+              },
+              "sensitiveGlobs": {
+                "type": "array",
+                "maxItems": 50,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 200
+                }
+              }
+            }
+          },
           "stagingGateAgentIds": {
             "type": "array",
             "items": {
@@ -677,7 +696,7 @@
     {
       "name": "ado_pr_autocomplete_arm_apply",
       "displayName": "Arm auto-complete for a pull request",
-      "description": "Arm ONE completion for the current head of one pull request. Scope, exactly: organization alroze, project alroze-technologies, repository KippiOwl, target refs/heads/main, source branch of the same repository. Anything else is refused, and nothing is sent to Azure DevOps. Only the pull request's recorded author agent (if listed for auto-complete) or an operator may arm; the issue must be yours, in progress or in review. Never completes inline: the plugin completes on a later check only if every gate holds on that exact head (blocking policies approved, security verdict on this head, no active threads, no hold). The pull request must be linked to your issue (ado_link_create). A new push retires it. The completion goes only into refs/heads/main. The plugin re-reads the pull request's repository, target and head as the last provider check, after its other guard checks and immediately before the request is sent, and refuses if any of them no longer holds. Azure DevOps does not lock the target between that read and the call (the Board accepted that interval). Only operators enable the route, in the plugin settings (platformAdmin.autoComplete.enabled, off by default).",
+      "description": "Arm ONE completion for the current head of one pull request. Scope, exactly: organization alroze, project alroze-technologies, repository KippiOwl, target refs/heads/main, source branch of the same repository. Anything else is refused, and nothing is sent to Azure DevOps. Only the pull request's recorded author agent (if listed for auto-complete) or an operator may arm; the issue must be yours, in progress or in review. Never completes inline: the plugin completes on a later check only if every gate holds on that exact head (blocking policies approved, required verdicts on this head, no active threads, no hold). The pull request must be linked to your issue (ado_link_create). A new push retires it. The completion goes only into refs/heads/main. The plugin re-reads the pull request's repository, target and head as the last provider check, after its other guard checks and immediately before the request is sent, and refuses if any of them no longer holds. Azure DevOps does not lock the target between that read and the call (the Board accepted that interval). Only operators enable the route, in the plugin settings (platformAdmin.autoComplete.enabled, off by default).",
       "parametersSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1867,7 +1886,7 @@
     {
       "name": "ado_pr_complete_apply",
       "displayName": "Complete pull request (gated)",
-      "description": "Two phases. No actionId: checks the PR and asks for approval (a person on the issue, or approver agents via ado_pr_approval_post). With actionId: completes it once approved. Branch policies always apply; no bypass.",
+      "description": "With the staging light gate enabled for KippiOwl main, arms the current head using the scoped auto-complete settings and creates no approval card. Elsewhere, propose without actionId and apply with actionId after approval. Branch policies always apply.",
       "parametersSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1904,6 +1923,11 @@
           "reason": {
             "type": "string",
             "maxLength": 500
+          },
+          "issueId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Issue binding for scoped auto-complete."
           },
           "actionId": {
             "type": "string",

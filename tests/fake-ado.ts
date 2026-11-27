@@ -7,7 +7,10 @@ export interface FakePr {
   pullRequestId: number; status: string; isDraft: boolean; title: string; description: string; sourceRefName: string; targetRefName: string; mergeStatus: string;
   createdBy: { id: string; displayName: string }; reviewers: FakeReviewer[]; lastMergeSourceCommit: { commitId: string }; lastMergeCommit?: { commitId: string }; closedBy?: { id: string }; autoCompleteSetBy?: { id: string };
   repository: { id: string; name: string; project: { id: string; name: string } };
-  iterations: number; threads: Array<{ id: number; status: string; comments: Array<{ id: number; content: string }>; threadContext?: unknown }>;
+  iterations: number;
+  iterationHeads?: string[];
+  changes?: Array<{ changeType?: string; item?: { path?: string; isFolder?: boolean }; originalPath?: string }>;
+  threads: Array<{ id: number; status: string; comments: Array<{ id: number; content: string }>; threadContext?: unknown }>;
   statuses: Array<{ id: number; state: string; description: string; context: { name: string; genre: string }; iterationId?: number }>;
   completionOptions?: Record<string, unknown>; completionQueueTime?: string;
   /** The source branch is in this fork repository (ALRAA-3019: a fork pull request is refused by the last-pusher check). */
@@ -75,7 +78,8 @@ export class FakeAdo {
   /** Test hook: stored value of requesterCannotBeApprover regardless of what the plugin sent. */
   forceCheckFlag?: boolean;
   /** Test hook: answer a request before the built-in routes (used by the release bundle adapter test). */
-  extra: ((method: string, path: string, query: URLSearchParams, body: unknown, who: string) => { status: number; body?: unknown } | undefined) | null = null;
+  extra: ((method: string, path: string, query: URLSearchParams, body: unknown, who: string) =>
+    { status: number; body?: unknown } | undefined | Promise<{ status: number; body?: unknown } | undefined>) | null = null;
   validPats = new Set<string>(['author-pat', 'reviewer-pat']);
   clients = new Map<string, string>(); // clientId:secret -> identity id
   tokens = new Map<string, string>(); // access token -> identity id
@@ -124,7 +128,8 @@ export class FakeAdo {
     this.calls.push({ method: req.method ?? 'GET', path, query: url.searchParams, auth, body });
     const send = (status: number, data?: unknown, headers: Record<string, string> = {}) => {
       res.statusCode = status; for (const [k, v] of Object.entries(headers)) res.setHeader(k, v);
-      if (typeof data === 'string') { res.setHeader('content-type', 'text/plain'); res.end(data); } else { res.setHeader('content-type', 'application/json'); res.end(data === undefined ? '' : JSON.stringify(data)); }
+      if (Buffer.isBuffer(data)) { res.setHeader('content-type', 'application/zip'); res.end(data); }
+      else if (typeof data === 'string') { res.setHeader('content-type', 'text/plain'); res.end(data); } else { res.setHeader('content-type', 'application/json'); res.end(data === undefined ? '' : JSON.stringify(data)); }
     };
     const m = /^\/login\/([^/]+)\/oauth2\/v2\.0\/token$/.exec(path);
     if (m) {
@@ -135,10 +140,16 @@ export class FakeAdo {
     }
     for (const f of this.failures) if (f.times > 0 && f.match.test(`${req.method} ${path}`)) { f.times--; return send(f.status, f.body ?? { message: `scripted ${f.status}` }, f.headers); }
     const who = this.identityOf(auth);
+    // Signed artifact content is temporary anonymous access: it is served without any credential, like the real signed URLs.
+    if (!who && path.includes('/signed/')) {
+      const p = path.replace(new RegExp(`^/${this.org}`), '');
+      const r = await this.extra?.(req.method ?? 'GET', p, url.searchParams, body, 'anonymous');
+      if (r !== undefined) return send(r.status, r.body);
+    }
     if (!who) { res.statusCode = 203; res.setHeader('content-type', 'text/html'); return void res.end('<html>sign in</html>'); }
 
     const p = path.replace(new RegExp(`^/${this.org}`), '');
-    if (this.extra) { const r = this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body); }
+    if (this.extra) { const r = await this.extra(req.method ?? 'GET', p, url.searchParams, body, who); if (r !== undefined) return send(r.status, r.body); }
     if (p === '/_apis/connectionData') return send(200, { authenticatedUser: { id: who, providerDisplayName: who === 'author-bot' ? 'Paperclip Author' : 'Paperclip Reviewer' } });
     if (p === '/_apis/projects') return send(200, { count: 1, value: [{ id: this.project.id, name: this.project.name, state: 'wellFormed' }] });
     let g: RegExpExecArray | null;
@@ -206,8 +217,20 @@ export class FakeAdo {
         }
       }
       if (sub === 'labels' && req.method === 'GET') return send(200, { value: (pr.labels ?? []).map((l) => ({ active: true, ...l })) });
-      if (sub === 'iterations') return send(200, { value: Array.from({ length: pr.iterations }, (_, i) => ({ id: i + 1 })) });
-      if ((g = /^iterations\/(\d+)\/changes$/.exec(sub))) return send(200, { changeEntries: [{ changeType: 'edit', item: { path: '/apps/x/app.yaml' } }] });
+      if (sub === 'iterations') {
+        const value = Array.from({ length: pr.iterations }, (_, i) => ({
+          id: i + 1, sourceRefCommit: { commitId: pr.iterationHeads?.[i] ?? pr.lastMergeSourceCommit.commitId },
+        }));
+        return send(200, { count: value.length, value });
+      }
+      if ((g = /^iterations\/(\d+)\/changes$/.exec(sub))) {
+        const all = pr.changes ?? [{ changeType: 'edit', item: { path: '/apps/x/app.yaml' } }];
+        const top = Number(url.searchParams.get('$top') ?? 100);
+        const skip = Number(url.searchParams.get('$skip') ?? 0);
+        const changeEntries = all.slice(skip, skip + top);
+        const nextSkip = skip + changeEntries.length;
+        return send(200, { changeEntries, nextSkip: nextSkip < all.length ? nextSkip : 0, nextTop: nextSkip < all.length ? top : 0 });
+      }
       if (sub === 'statuses') {
         if (req.method === 'GET') return send(200, { value: pr.statuses });
         const b = body as { state: string; description: string; context: { name: string; genre: string }; iterationId?: number };
@@ -310,6 +333,6 @@ export class FakeAdo {
     return send(404, { message: `fake: no route ${req.method} ${p}` });
   }
   private view(pr: FakePr): Record<string, unknown> {
-    const { iterations: _i, threads: _t, statuses: _s, labels: _l, ...rest } = pr; return rest;
+    const { iterations: _i, iterationHeads: _h, changes: _c, threads: _t, statuses: _s, labels: _l, ...rest } = pr; return rest;
   }
 }

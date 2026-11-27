@@ -3,6 +3,7 @@
 import type { Config, IdentityConfig, Role, SecretRef } from '../config.ts';
 import { RateGate } from './rate.ts';
 import { neutralize } from '../sanitize.ts';
+import { downloadBounded, DownloadRefused, type ResolvedAddress } from './download.ts';
 
 /** Identity a client is bound to. `admin` is the optional platform administration identity; it is never a stored connection role. */
 export type ClientRole = Role | 'admin';
@@ -32,6 +33,25 @@ export interface ClientDeps {
   fetch: FetchPort; resolveSecret: SecretResolver; now?: () => number; sleep?: (ms: number) => Promise<void>;
   /** Override only in tests; production always talks to Microsoft hosts. */
   loginBase?: string; apiBase?: (cfg: Config) => string;
+  /** Destination check for signed artifact downloads. Override only in tests; the default allows HTTPS on Azure artifact hosts only. */
+  signedUrlGuard?: (url: URL) => void;
+  /**
+   * Binary-preserving transport for signed artifact downloads. The host RPC `fetch` decodes the whole body as UTF-8 and
+   * reconstructs a Response from that string (protocol `http.fetch` returns `body: string`), which silently corrupts
+   * binary archives — a deflated ZIP loses bytes and becomes unreadable. The plugin SDK documents standard Node
+   * `fetch` as a supported direct transport, but it resolves DNS itself, pins nothing and has no deadline, so the
+   * production default is the plugin's own Node transport (`downloadBounded`): explicit public-address validation,
+   * connection pinning to the validated addresses, an end-to-end deadline, the real streamed bytes and the byte cap
+   * enforced on the true stream with the body cancelled on refusal. Only the download uses it: API calls keep the
+   * host-pinned transport. `binaryFetch` remains as a test seam.
+   */
+  binaryFetch?: FetchPort;
+  /** Hostname resolution seam for the default download transport. Default: DNS lookup of all addresses. */
+  resolveHost?: (host: string) => Promise<ResolvedAddress[]>;
+  /** Address validation seam for the default download transport. Default: public addresses only. */
+  validateAddresses?: (host: string, addresses: ResolvedAddress[]) => ResolvedAddress[];
+  /** End-to-end download deadline. Default 60s. */
+  downloadDeadlineMs?: number;
 }
 
 export class AdoClient {
@@ -115,11 +135,12 @@ export class AdoClient {
    * One REST call. Retries only idempotent transient failures, at most twice, honouring Retry-After.
    * `noRetry` turns every transport retry off: a caller that writes state (the automatic reviewer vote) must re-read and reconcile itself.
    */
-  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void> } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
+  async request<T = unknown>(method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE', path: string, opts: { query?: Record<string, string | number | boolean | undefined>; body?: unknown; contentType?: string; apiVersion?: string; project?: string; etag?: string; allowNotModified?: boolean; baseUrl?: string; raw?: boolean; accept?: string; noRetry?: boolean; beforeSend?: () => Promise<void>; bytes?: boolean } = {}): Promise<{ status: number; data: T; etag: string | null; headers: Headers }> {
     const parked = this.gate.parkedSeconds();
     if (parked > 0) throw new AdoError('ado_rate_limited', 429, `identity ${this.role} is parked`, parked);
     const base = opts.baseUrl ?? this.orgBase;
-    const url = new URL(`${base}${opts.project ? '/' + encodeURIComponent(opts.project) : ''}/_apis/${path.replace(/^\/+/, '')}`);
+    // An absolute `baseUrl` (a signed artifact URL) is used exactly as given; otherwise the org/project/_apis shape applies.
+    const url = opts.baseUrl ? new URL(base) : new URL(`${base}${opts.project ? '/' + encodeURIComponent(opts.project) : ''}/_apis/${path.replace(/^\/+/, '')}`);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, String(v));
     if (!url.searchParams.has('api-version')) url.searchParams.set('api-version', opts.apiVersion ?? API);
     const retryable = (method === 'GET' || method === 'PUT' || method === 'DELETE') && opts.noRetry !== true;
@@ -155,10 +176,10 @@ export class AdoClient {
         if (retryable && attempt <= 2) { await this.sleep(400 * attempt); continue; }
         throw new AdoError('ado_unavailable', res.status, `Azure DevOps returned HTTP ${res.status}`);
       }
-      const text = await res.text();
+      let text: string | null = null;
       let data: unknown = undefined;
-      if (opts.raw) data = text;
-      else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } }
+      if (opts.bytes) data = Buffer.from(await res.arrayBuffer());
+      else { text = await res.text(); if (opts.raw) data = text; else if (text) { try { data = JSON.parse(text); } catch { data = undefined; } } }
       if (this.role === 'admin' && res.status >= 400) {
         const code = res.status === 403 || res.status === 404 ? 'not_found_or_forbidden' : res.status === 409 ? 'ado_conflict' : 'ado_bad_request';
         throw new AdoError(code, res.status, `admin: Azure DevOps returned HTTP ${res.status}`);
@@ -174,6 +195,76 @@ export class AdoClient {
   async get<T = unknown>(path: string, query?: Record<string, string | number | boolean | undefined>, project?: string, extra: { apiVersion?: string; etag?: string } = {}): Promise<T> {
     return (await this.request<T>('GET', path, { query, project, ...extra })).data;
   }
+
+  /**
+   * Credential-free download of a signed artifact URL. Azure documents signed content as temporary anonymous access, so this
+   * deliberately never sends the identity's PAT or bearer token, and never goes through `request` (which always authorizes).
+   * The destination must be HTTPS on an expected Azure artifact host (the default guard; tests may inject their own), the URL
+   * is used exactly as given (the signature lives in its query), redirects are refused, and the body is bounded while it
+   * streams — an oversized response is refused before it is ever fully buffered, and the body is cancelled on every
+   * refusal. With no injected `binaryFetch`, the production default is `downloadBounded` (Node's own HTTP stack):
+   * it validates that the hostname resolves to public addresses only, pins the connection to the validated addresses
+   * (the socket's DNS lookup cannot land anywhere else), and enforces an end-to-end deadline so a slow response under
+   * the byte cap can never stall the inbox drain.
+   */
+  async downloadAnonymous(url: string, maxBytes: number): Promise<Buffer> {
+    // The URL guard runs for every transport: the destination must be HTTPS on an expected Azure artifact host.
+    let guardUrl: URL;
+    try { guardUrl = new URL(url); } catch { throw new SendRefused('signed_url_malformed'); }
+    (this.deps.signedUrlGuard ?? defaultSignedUrlGuard)(guardUrl);
+    if (this.deps.binaryFetch) return await this.fetchAnonymous(guardUrl.toString(), maxBytes);
+    try {
+      return await downloadBounded(url, { maxBytes, deadlineMs: this.deps.downloadDeadlineMs, resolveHost: this.deps.resolveHost, validateAddresses: this.deps.validateAddresses });
+    } catch (e) {
+      if (e instanceof DownloadRefused) {
+        if (e.code === 'signed_download_too_large') throw new SendRefused('signed_download_too_large');
+        if (e.code === 'signed_url_malformed') throw new SendRefused('signed_url_malformed');
+        if (e.code === 'signed_host_resolves_privately' || e.code === 'signed_url_unexpected_destination') throw new SendRefused(e.code);
+        if (e.code === 'signed_url_redirect') throw new AdoError('not_found_or_forbidden', e.status ?? 302, 'signed artifact download was redirected to an unexpected destination');
+        if (e.code === 'signed_download_status') throw new AdoError('ado_unavailable', e.status ?? 0, `signed artifact download returned HTTP ${e.status ?? 0}`);
+        throw new AdoError('ado_unavailable', 0, 'signed artifact download failed');
+      }
+      throw e;
+    }
+  }
+
+  /** Test-seam path: an injected `binaryFetch` behaves like a fetch with redirect refusal and a stream byte cap. */
+  private async fetchAnonymous(url: string, maxBytes: number): Promise<Buffer> {
+    let parsed: URL;
+    try { parsed = new URL(url); } catch { throw new SendRefused('signed_url_malformed'); }
+    let res: Response;
+    try {
+      // No authorization header by construction: the headers object below never receives a credential.
+      res = await this.deps.binaryFetch!(parsed.toString(), { method: 'GET', headers: { accept: 'application/zip' }, redirect: 'manual' });
+    } catch { throw new AdoError('ado_unavailable', 0, 'signed artifact download failed'); }
+    // Cancel the body on every early refusal (review 5): the socket must never keep draining a refused response.
+    if (res.status >= 300 && res.status < 400) { void res.body?.cancel().catch(() => {}); throw new AdoError('not_found_or_forbidden', res.status, 'signed artifact download was redirected to an unexpected destination'); }
+    if (res.status !== 200) { void res.body?.cancel().catch(() => {}); throw new AdoError('ado_unavailable', res.status, `signed artifact download returned HTTP ${res.status}`); }
+    const declared = Number(res.headers.get('content-length'));
+    if (Number.isFinite(declared) && declared > maxBytes) { void res.body?.cancel().catch(() => {}); throw new SendRefused('signed_download_too_large'); }
+    const reader = res.body?.getReader();
+    if (!reader) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > maxBytes) throw new SendRefused('signed_download_too_large');
+      return buf;
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) { void reader.cancel().catch(() => {}); throw new SendRefused('signed_download_too_large'); }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks);
+  }
+}
+
+/** The production destination check: HTTPS only, and only hosts Azure serves artifacts from. */
+export function defaultSignedUrlGuard(url: URL): void {
+  const host = url.hostname.toLowerCase();
+  if (url.protocol !== 'https:' || !(host === 'dev.azure.com' || host.endsWith('.visualstudio.com') || host.endsWith('.azureedge.net'))) throw new SendRefused('signed_url_unexpected_destination');
 }
 
 /** ADO error bodies carry `message`. It is untrusted text: cap it and neutralise instruction-like spans. */

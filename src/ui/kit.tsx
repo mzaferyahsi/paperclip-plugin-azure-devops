@@ -2,12 +2,13 @@ import type { ReactNode } from 'react';
 export const css = `
 .ado{display:grid;gap:16px;font-size:13px;min-width:0;max-width:1000px}.ado *{box-sizing:border-box}
 .ado h2{font-size:16px;margin:0}.ado h3{font-size:14px;margin:0}.ado p{margin:0}.ado .muted{color:var(--muted-foreground)}
-.ado button,.ado select,.ado input{font:inherit}.ado :focus-visible{outline:2px solid var(--ring);outline-offset:1px}
+.ado button,.ado select,.ado input,.ado textarea{font:inherit}.ado :focus-visible{outline:2px solid var(--ring);outline-offset:1px}
 .ado .row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
 .ado .btn{padding:6px 12px;min-height:28px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--foreground);cursor:pointer}
 .ado .btn:hover:not(:disabled){background:var(--accent)}.ado .btn.primary{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}.ado .btn:disabled{opacity:.5;cursor:not-allowed}
 .ado .field{display:grid;gap:4px}.ado .field label,.ado legend{font-weight:600}.ado .hint{color:var(--muted-foreground);font-size:12px}
-.ado input[type=text],.ado select{padding:6px 8px;min-height:28px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--foreground);max-width:100%}
+.ado input[type=text],.ado select,.ado textarea{padding:6px 8px;min-height:28px;border:1px solid var(--border);border-radius:6px;background:transparent;color:var(--foreground);max-width:100%}
+.ado textarea{width:100%;min-width:0;resize:vertical}
 .ado input[type=checkbox]{width:16px;height:16px;margin:0}
 .ado fieldset{border:1px solid var(--border);border-radius:8px;padding:12px;display:grid;gap:8px;margin:0;min-width:0}
 .ado .opt{display:flex;gap:8px;align-items:flex-start}.ado .scroll{overflow:auto;max-width:100%;max-height:200px}
