@@ -8,6 +8,7 @@ import { probeGitAuth, probePush } from './spike.ts';
 import { parseConfig, validateConfig, type Config } from './config.ts';
 import { ChildCreateNotSent, type Db, type Host } from './host.ts';
 
+const REVIEW_REQUEST_ORIGIN = 'plugin:mzaferyahsi.azure-devops:staging-review';
 const PIPELINE_EVENT_ORIGIN = 'plugin:mzaferyahsi.azure-devops:pipeline-event';
 import { NS } from './namespace.ts';
 import { noArrayParams } from './pg-array.ts';
@@ -39,8 +40,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const requireCompany = (v: unknown): string => { if (typeof v !== 'string' || !UUID.test(v)) throw new BadRequest('companyId is required'); return v; };
 
 function createHost(ctx: PluginContext, db: Db): Host {
-  const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string }) =>
-    ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title });
+  const toRef = (i: { id: string; identifier?: string | null; status: string; assigneeAgentId?: string | null; title?: string; description?: string | null; parentId?: string | null }) =>
+    ({ id: i.id, identifier: i.identifier ?? '', status: i.status, assigneeAgentId: i.assigneeAgentId ?? null, title: i.title, description: i.description ?? undefined, parentId: i.parentId });
   return {
     db, now: () => Date.now(), uuid: () => randomUUID(),
     log: { info: (m, x) => ctx.logger.info(m, x), warn: (m, x) => ctx.logger.warn(m, x), error: (m, x) => ctx.logger.error(m, x) },
@@ -65,6 +66,11 @@ function createHost(ctx: PluginContext, db: Db): Host {
         const r = await db.query<{ id: string; identifier: string; status: string; assignee_agent_id: string | null; title: string }>(`SELECT id, identifier, status, assignee_agent_id, title FROM public.issues WHERE company_id=$1 AND parent_id=$2 AND origin_kind=$3 AND origin_id=$4 LIMIT 1`, [companyId, parentIssueId, PIPELINE_EVENT_ORIGIN, originId]);
         return r[0] ? { id: r[0].id, identifier: r[0].identifier, status: r[0].status, assigneeAgentId: r[0].assignee_agent_id, title: r[0].title } : null;
       },
+      async findReviewRequest(companyId, parentId, originId) {
+        const issues = await ctx.issues.list({ companyId, originKind: REVIEW_REQUEST_ORIGIN, originId, includePluginOperations: true, limit: 2 });
+        const issue = issues.find((i) => i.parentId === parentId);
+        return issue ? toRef(issue) : null;
+      },
       // A private or unreadable issue is reported as missing: the plugin must not fail a whole sync because one issue is off limits.
       async get(companyId, issueId) { try { const i = await ctx.issues.get(issueId, companyId); return i ? toRef(i as never) : null; } catch { return null; } },
       async blockers(companyId, issueId) { const r = await ctx.issues.relations.get(issueId, companyId); return r.blockedBy.map((b) => ({ id: b.id, identifier: b.identifier ?? '', status: b.status })); },
@@ -84,8 +90,10 @@ function createHost(ctx: PluginContext, db: Db): Host {
       },
       async createChild(companyId, parentId, c) {
         const parent = await ctx.issues.get(parentId, companyId).catch(() => { throw new ChildCreateNotSent('parent read failed before create'); });
-        if (!parent && c.pipelineEventOriginId) throw new ChildCreateNotSent('parent unavailable before create');
-        const r = await ctx.issues.create({ companyId, parentId, ...(parent?.projectId ? { projectId: parent.projectId } : {}), title: c.title.slice(0, 200), description: c.description.slice(0, 19000), assigneeAgentId: c.assigneeAgentId, status: 'todo', ...(c.pipelineEventOriginId ? { originKind: PIPELINE_EVENT_ORIGIN, originId: c.pipelineEventOriginId } : { originKind: 'plugin:mzaferyahsi.azure-devops:approval' }) } as never)
+        if (!parent && (c.pipelineEventOriginId || c.reviewRequestOriginId)) throw new ChildCreateNotSent('parent unavailable before create');
+        const r = await ctx.issues.create({ companyId, parentId, ...(parent?.projectId ? { projectId: parent.projectId } : {}), title: c.title.slice(0, 200), description: c.description.slice(0, 19000), assigneeAgentId: c.assigneeAgentId, status: 'todo', ...(c.pipelineEventOriginId ? { originKind: PIPELINE_EVENT_ORIGIN, originId: c.pipelineEventOriginId }
+          : c.reviewRequestOriginId ? { originKind: REVIEW_REQUEST_ORIGIN, originId: c.reviewRequestOriginId }
+          : { originKind: 'plugin:mzaferyahsi.azure-devops:approval' }) } as never)
           .catch((e: unknown) => {
             // A capability denial is a definite refusal: the create was never attempted, so the claims may be released.
             // Any other error keeps the unknown-outcome path (reconcile, never recreate).

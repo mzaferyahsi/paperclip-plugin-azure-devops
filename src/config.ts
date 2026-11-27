@@ -263,11 +263,13 @@ function parseStagingLightGate(v: unknown): StagingLightGateConfig {
   const bad = () => { throw new Error('Invalid approval.stagingLightGate configuration'); };
   if (v !== undefined && (!v || typeof v !== 'object' || Array.isArray(v))) bad();
   const r = rec(v);
-  if (Object.keys(r).some((k) => k !== 'enabled' && k !== 'sensitiveGlobs')) bad();
+  if (Object.keys(r).some((k) => k !== 'enabled' && k !== 'sensitiveGlobs' && k !== 'autoRequestReviews')) bad();
   if (r.enabled !== undefined && typeof r.enabled !== 'boolean') bad();
+  if (r.autoRequestReviews !== undefined && typeof r.autoRequestReviews !== 'boolean') bad();
   const globs = r.sensitiveGlobs ?? [];
   if (r.sensitiveGlobs === null || !validSensitiveGlobs(globs)) bad();
-  return { enabled: r.enabled === true, sensitiveGlobs: globs as string[] };
+  return { enabled: r.enabled === true, sensitiveGlobs: globs as string[],
+    ...(r.autoRequestReviews === undefined ? {} : { autoRequestReviews: r.autoRequestReviews === true }) };
 }
 
 function parseApproval(v: unknown): ApprovalConfig {

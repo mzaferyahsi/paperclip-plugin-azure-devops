@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ensureIcu60SonameDir, releaseIcu60SonameDir } from './icu60-links.ts';
 
 // Own devDependencies first (what CI uses), then a Paperclip install (PC_HOST_NODE_MODULES or ~/.paperclip).
 const CANDIDATES = [process.env.PC_HOST_NODE_MODULES, join(import.meta.dirname, '../node_modules'), join(homedir(), '.paperclip/cli/current/node_modules')].filter((x): x is string => !!x);
@@ -20,7 +21,9 @@ export async function startPg(sessionTimeZone = 'America/Los_Angeles'): Promise<
   const { Client } = require('pg');
   const dir = mkdtempSync(join(tmpdir(), 'tu-pg-'));
   const data = join(dir, 'data');
-  const env = { ...process.env, LC_ALL: 'C', LD_LIBRARY_PATH: [join(bin, '..', 'lib'), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') };
+  // Pinned embedded-postgres ICU 60 soname fix: throws (fail closed) if the bundled .so.60.2 files are missing.
+  const icu60Dir = ensureIcu60SonameDir(join(bin, '..', 'lib'));
+  const env = { ...process.env, LC_ALL: 'C', LD_LIBRARY_PATH: [icu60Dir, join(bin, '..', 'lib'), process.env.LD_LIBRARY_PATH].filter(Boolean).join(':') };
   const run = (name: string, args: string[]) => {
     try {
       execFileSync(join(bin, name), args, { env, stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 });
@@ -41,7 +44,7 @@ export async function startPg(sessionTimeZone = 'America/Los_Angeles'): Promise<
     async execute(sql, params) { const r = await client.query(sql, params); return { rowCount: r.rowCount ?? 0 }; },
     async stop() {
       await client.end();
-      try { execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', 'stop'], { env, stdio: 'ignore' }); } finally { rmSync(dir, { recursive: true, force: true }); }
+      try { execFileSync(join(bin, 'pg_ctl'), ['-D', data, '-m', 'immediate', 'stop'], { env, stdio: 'ignore' }); } finally { releaseIcu60SonameDir(icu60Dir); rmSync(dir, { recursive: true, force: true }); }
     },
   };
 }

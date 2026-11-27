@@ -86,7 +86,10 @@ export class Store {
     const r = await this.db.execute(
       `INSERT INTO ${NS}.link (id,company_id,issue_id,kind,org,project_id,repo_id,external_id,source,confidence,author_agent_id,created_by_run_id,created_at,last_seen_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
        ON CONFLICT (company_id,issue_id,kind,org,project_id,repo_id,external_id) DO UPDATE SET last_seen_at=EXCLUDED.last_seen_at, released_at=NULL,
-         confidence=CASE WHEN ${NS}.link.confidence='exact' OR EXCLUDED.confidence='exact' THEN 'exact' ELSE 'likely' END`,
+         confidence=CASE WHEN ${NS}.link.confidence='exact' OR EXCLUDED.confidence='exact' THEN 'exact' ELSE 'likely' END,
+         source=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.source ELSE ${NS}.link.source END,
+         author_agent_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.author_agent_id ELSE ${NS}.link.author_agent_id END,
+         created_by_run_id=CASE WHEN EXCLUDED.source='verified_created' THEN EXCLUDED.created_by_run_id ELSE ${NS}.link.created_by_run_id END`,
       [l.id, l.companyId, l.issueId, l.kind, l.org, l.projectId, l.repoId, l.externalId, l.source, l.confidence, l.authorAgentId ?? null, l.runId ?? null, nowIso]);
     return r.rowCount > 0;
   }
@@ -160,6 +163,21 @@ export class Store {
   async once(companyId: string, key: string, nowIso: string, owner = '', outcome = ''): Promise<boolean> {
     return (await this.db.execute(`INSERT INTO ${NS}.effect (company_id,effect_key,at,owner,outcome) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, [companyId, key, nowIso, owner, outcome])).rowCount > 0;
   }
+  /** The latest prior requested head, only if this reviewer's latest verdict on it is an approval. */
+  async stagingReviewedHead(companyId: string, prefix: string, currentHead: string, snap: PrSnapshot, fn: string, reviewer: string): Promise<string | undefined> {
+    const rows = await this.db.query<{ head: string; vote: number | null }>(
+      `SELECT right(e.effect_key,40) AS head,
+         (SELECT v.vote FROM ${NS}.verdict v WHERE v.company_id=e.company_id AND v.project_id=$4 AND v.repo_id=$5
+           AND v.pr_id=$6 AND v.commit_id=right(e.effect_key,40) AND v.verdict_function=$7 AND v.agent_id=$8
+           ORDER BY v.at DESC, v.id DESC LIMIT 1) AS vote
+       FROM ${NS}.effect e WHERE e.company_id=$1 AND left(e.effect_key,length($2::text))=$2::text
+         AND e.outcome='created' AND e.issue_id IS NOT NULL AND right(e.effect_key,40)<>$3
+       ORDER BY e.at DESC, e.effect_key DESC LIMIT 1`,
+      [companyId, prefix, currentHead, snap.projectId, snap.repoId, snap.prId, fn, reviewer]);
+    const prior = rows[0];
+    return prior?.vote === 5 || prior?.vote === 10 ? prior.head : undefined;
+  }
+
   /** The full effect row for a key, or null. The pipeline-event notifier reconciles on the persisted outcome and issue id, not on mutable issue fields. */
   async effectOf(companyId: string, key: string): Promise<{ at: string; owner: string; outcome: string; issueId: string | null } | null> {
     const r = await this.db.query<{ at: Date | string; owner: string; outcome: string; issue_id: string | null }>(`SELECT at,owner,outcome,issue_id FROM ${NS}.effect WHERE company_id=$1 AND effect_key=$2 LIMIT 1`, [companyId, key]);

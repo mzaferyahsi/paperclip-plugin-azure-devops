@@ -61,8 +61,15 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
       }
     }
     const prId = existing.pullRequestId;
-    // Link first: the review status is only published for pull requests that have a linked issue.
-    if (issue) await svc.store.addLink({ id: host.uuid(), companyId: run.companyId, issueId: issue.id, kind: 'pull_request', org: cfg.organization.name, projectId: project.projectId, repoId: existing.repository?.id ?? '', externalId: String(prId), source: created || existing.createdBy?.id === me ? 'created' : 'tool', confidence: 'exact', authorAgentId: created ? run.agentId : null, runId: run.runId }, nowIso());
+    // Only a create by the issue's assignee or an operator establishes producer authority.
+    // An existing PR, a branch match and a readable issue ID can still supply a normal link.
+    if (issue) {
+      const verified = created && (issue.assigneeAgentId?.toLowerCase() === run.agentId.toLowerCase() || roleAllowed(cfg, run.agentId, 'operator'));
+      const source = verified ? 'verified_created' : created || existing.createdBy?.id === me ? 'created' : 'tool';
+      await svc.store.addLink({ id: host.uuid(), companyId: run.companyId, issueId: issue.id, kind: 'pull_request',
+        org: cfg.organization.name, projectId: project.projectId, repoId: existing.repository?.id ?? '', externalId: String(prId),
+        source, confidence: 'exact', authorAgentId: created ? run.agentId : null, runId: run.runId }, nowIso());
+    }
     const { snap } = await svc.syncPr(run.companyId, cfg, project, repo, prId, 'tool:ado_pr_create');
     if (issue) {
       if (await svc.store.once(run.companyId, `pr:${snap.projectId}/${snap.repoId}/${prId}:opened:${issue.id}`, nowIso()))
@@ -76,7 +83,7 @@ export function makeWriteTools(svc: Service, agentName: (companyId: string, agen
   }
 
   async function ownPr(run: RunCtx, projectId: string, repoId: string, prId: number): Promise<boolean> {
-    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND project_id=$2 AND repo_id=$3 AND external_id=$4 AND source IN ('created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
+    const rows = await host.db.query<{ n: string }>(`SELECT count(*)::text n FROM ${NS}.link WHERE company_id=$1 AND kind='pull_request' AND project_id=$2 AND repo_id=$3 AND external_id=$4 AND source IN ('created','verified_created','adopted')`, [run.companyId, projectId, repoId, String(prId)]);
     return Number(rows[0]?.n ?? 0) > 0;
   }
 

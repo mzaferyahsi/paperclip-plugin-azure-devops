@@ -115,7 +115,7 @@ export async function housekeeping(host: Host): Promise<void> {
   const cut180 = new Date(host.now() - 180 * 86400_000).toISOString();
   await host.db.execute(`DELETE FROM ${NS}.webhook_inbox WHERE received_at<$1 AND status IN ('done','skipped','failed','rejected')`, [cut14]);
   await host.db.execute(`DELETE FROM ${NS}.audit WHERE at<$1`, [cut180]);
-  await host.db.execute(`DELETE FROM ${NS}.effect WHERE at<$1`, [cut180]);
+  await host.db.execute(`DELETE FROM ${NS}.effect WHERE at<$1 AND effect_key NOT LIKE 'staging-review:%'`, [cut180]);
   // A row stuck in 'processing' (worker died mid-drain) goes back to pending after ten minutes.
   await host.db.execute(`UPDATE ${NS}.webhook_inbox SET status=CASE WHEN attempts>=${MAX_ATTEMPTS} THEN 'failed' ELSE 'pending' END WHERE status='processing' AND next_attempt_at<$1`, [new Date(host.now() - 600_000).toISOString()]);
 }

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.18.1
+
+- Opt-in automatic light review requests for ready KippiOwl PRs into main (ALRAA-3216). The plugin requires a verified producer link and uses the staging light gate's reviewer policy. Each new head gets its own request and preserves prior tasks. Delta review requires approval from the assigned reviewer on the latest prior requested head. Otherwise the request calls for a full review and a recheck of prior findings. Request failures are audited and do not change the completion gate.
+
 ## 0.18.0
 
 - Staging light gate (ALRAA-3215, default off) for same-repository KippiOwl PRs into main. Requires an exact-head TechLead verdict and approved blocking policies, plus Security for a sensitive or unverified changed-file list. Both completion entry points share the auto-complete engine and send guard. Settings and approval readback expose the required functions and changed-file classification. See [the staging light gate runbook](docs/staging-light-gate.md).

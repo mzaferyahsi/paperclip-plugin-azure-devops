@@ -183,7 +183,10 @@ export class FakeAdo {
       }
       const b = body as { sourceRefName: string; targetRefName: string; title: string; description: string; isDraft: boolean };
       if ([...this.prs.values()].some((x) => x.status === 'active' && x.sourceRefName === b.sourceRefName && x.targetRefName === b.targetRefName)) return send(409, { message: 'TF401179: An active pull request for the source and target branch already exists.' });
-      const pr = this.addPr({ pullRequestId: this.nextId++, sourceRefName: b.sourceRefName, targetRefName: b.targetRefName, title: b.title, description: b.description, isDraft: b.isDraft, createdBy: { id: who, displayName: who } });
+      const requestedRepo = decodeURIComponent(g[1]!).toLowerCase();
+      const repo = this.repos.find((r) => [r.id, r.name].some((name) => name.toLowerCase() === requestedRepo));
+      const repository = repo ? { ...repo, project: this.project } : undefined;
+      const pr = this.addPr({ ...(repository ? { repository } : {}), pullRequestId: this.nextId++, sourceRefName: b.sourceRefName, targetRefName: b.targetRefName, title: b.title, description: b.description, isDraft: b.isDraft, createdBy: { id: who, displayName: who } });
       return send(201, this.view(pr));
     }
     if ((g = /^\/([^/]+)\/_apis\/git\/repositories\/([^/]+)\/pullrequests\/(\d+)(?:\/(.*))?$/.exec(p))) {

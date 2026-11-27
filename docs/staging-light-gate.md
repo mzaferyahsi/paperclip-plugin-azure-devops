@@ -11,6 +11,16 @@ Version 0.18.0 ships with the light gate off. The Board authorized this gate in 
 - The author (listed as a proposer) or an operator arms one request on a bound issue they own. Both `ado_pr_autocomplete_arm_apply` and the scoped `ado_pr_complete_apply` use this admission and return `armed`. The scoped route uses the configured auto-complete merge options and creates no approval card. It returns `not_enabled` when auto-complete is disabled. Pending legacy completion actions for this scope cannot send a completion while the light gate applies.
 - The worker reads the classification again at settle and in the send guard. `evidence_unavailable` means that the unverified file list required a Security verdict that was missing. The request stays armed and sends nothing. A moved head retires the request. Arm the new head after checking it.
 
+## Automatic review requests
+
+Version 0.18.1 adds `approval.stagingLightGate.autoRequestReviews`. It defaults to `false` and applies only while the light gate is enabled. Enable it for the light review route after configuring the TechLead and Security reviewers. The first eligible observation of a ready pull request, including a draft marked ready or a new head on an open PR, uses the same changed-file policy as the gate to select reviewers.
+
+Automatic requests require one verified producer issue. The issue assignee or an operator can establish this binding when creating the PR through `ado_pr_create`. The issue assignee can also adopt a hand-opened PR through `ado_link_create` with `author: true`. Branch and title matches, ordinary links, and older create links without ownership evidence do not establish a binding.
+
+Each required reviewer receives one request per full head. A new head gets a fresh task and earlier tasks keep their original head and status. The host cannot safely retarget or cancel an earlier task while a verdict may be publishing. A request names both heads and asks for a delta review only when the assigned reviewer last voted approve or approve with suggestions on the latest prior requested head. Otherwise it asks for a full PR diff review and a recheck of every prior finding, including findings on code unchanged by the push. A rejection always calls for the full review because the verdict ledger does not establish prior coverage or capture the findings. Reviewers check the current head before starting and publish with `ado_pr_review_post` before closing their tasks.
+
+A missing verified producer or failed task creation is recorded in the audit log. A verified producer also receives a fallback comment when its request fails. Disable `autoRequestReviews` to stop automatic requests. The staging light gate continues to enforce its verdict and completion checks.
+
 ## Configuration
 
 Set `approval.verdictFunctions.techlead` and `approval.verdictFunctions.security` to their reviewer agent IDs. A TechLead reviewer may not also be a merge approver or a Security reviewer. Keep `approval.requiredVerdictFunctions` for existing approval routes, and retain `security` in `platformAdmin.autoComplete.requiredVerdictFunctions` so a rollback can restore the legacy auto-complete rule in one edit.

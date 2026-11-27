@@ -7,6 +7,7 @@ import { currentStatusState, toPrSnapshot, toWiSnapshot, type PrSnapshot, type W
 import { BOARD_ACCEPTED_INTERVAL, type TargetControl } from './autocomplete/target-control.ts';
 import type { Config, ProjectConfig, Role } from './config.ts';
 import { deltaEvents, prKey, snapshotChanged, type PrEvent } from './delta.ts';
+import { StagingReviewRequests } from './gate/staging-review-requests.ts';
 import { ChildCreateNotSent, type Host, type IssueRef } from './host.ts';
 import { issueKeyFromBranch, issueKeyFromTitle } from './links.ts';
 import { neutralize } from './sanitize.ts';
@@ -44,6 +45,8 @@ export class Service {
   targetControl: TargetControl = BOARD_ACCEPTED_INTERVAL;
   private sets = new Map<string, ClientSet>();
   private adminSets = new Map<string, { sig: string; gate: RateGate; api: AdoApi; identities: AdoApi }>();
+  private stagingReviews = new StagingReviewRequests();
+
   constructor(host: Host) { this.host = host; this.store = new Store(host.db); }
 
   async cfg(companyId: string): Promise<Config> {
@@ -427,6 +430,7 @@ export class Service {
     const links = await this.store.linksForObject(companyId, 'pull_request', snap.org, snap.projectId, snap.repoId, String(prId));
     const events = deltaEvents(prev, snap);
     await this.applyEvents(companyId, cfg, snap, events, links, why);
+    await this.stagingReviews.observe(this, companyId, cfg, project, snap, links, why);
     return { snap, prev, events, links };
   }
 

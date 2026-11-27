@@ -1,4 +1,4 @@
-export interface StagingLightGateConfig { enabled: boolean; sensitiveGlobs: string[] }
+export interface StagingLightGateConfig { enabled: boolean; autoRequestReviews?: boolean; sensitiveGlobs: string[] }
 
 export type ChangedFilesEvidence =
   | { state: 'complete'; paths: string[] }

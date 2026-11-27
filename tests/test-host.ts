@@ -31,7 +31,7 @@ export const REVIEWER_AGENT = 'a0000000-0000-4000-8000-000000000002';
 export const OPERATOR_AGENT = 'a0000000-0000-4000-8000-000000000003';
 export const SECRET_IDS = { author: 's0000000-0000-4000-8000-000000000001', reviewer: 's0000000-0000-4000-8000-000000000002', hook: 's0000000-0000-4000-8000-000000000003', basic: 's0000000-0000-4000-8000-000000000004' };
 
-export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; pipelineEventOriginId?: string }
+export interface TestIssue extends IssueRef { comments: string[]; wakes: Array<{ reason: string; key: string }>; companyId: string; parentId?: string; description?: string; blockedBy?: string[]; blockersUnreadable?: boolean; pipelineEventOriginId?: string; reviewRequestOriginId?: string }
 export interface Harness {
   host: Host; pg: TestPg; fake: FakeAdo; now: { t: number }; issues: Map<string, TestIssue>; checkouts: Map<string, string>; configs: Map<string, Config | null>; secrets: Record<string, string>;
   interactions: Map<string, InteractionState & { issueId: string; prompt: string }>; childIssues: { allowed: boolean; lostReplies: number }; metrics: Array<[string, number]>; logs: string[]; stop(): Promise<void>;
@@ -90,12 +90,13 @@ export async function makeHarness(fake: FakeAdo, configOver: Record<string, unkn
       createChild: async (c, parentId, d) => {
         // A definite refusal (capability denial): the create is never attempted, so the claims may be released.
         if (!childIssues.allowed) throw new ChildCreateNotSent('capability issues.create not granted');
-        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description, pipelineEventOriginId: d.pipelineEventOriginId } as TestIssue;
+        const i: TestIssue = { id: randomUUID(), identifier: `CH-${issues.size + 1}`, status: 'todo', assigneeAgentId: d.assigneeAgentId, comments: [], wakes: [], companyId: c, title: d.title, parentId, description: d.description, pipelineEventOriginId: d.pipelineEventOriginId, reviewRequestOriginId: d.reviewRequestOriginId } as TestIssue;
         issues.set(i.id, i);
         // A lost reply: the create commits, then throws (the caller sees an unknown outcome and must reconcile on the origin id).
         if (childIssues.lostReplies > 0) { childIssues.lostReplies--; throw new Error('reply lost after commit'); }
         return i;
       },
+      findReviewRequest: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.reviewRequestOriginId === originId) ?? null,
       findPipelineEventChild: async (c, parentId, originId) => [...issues.values()].find((x) => x.companyId === c && x.parentId === parentId && x.pipelineEventOriginId === originId) ?? null,
     },
     metric: (n, v) => { metrics.push([n, v]); },

@@ -183,6 +183,8 @@ function StagingLightGateCard({ cfg, set, agents, setCfg }: { cfg: Cfg; set: (pa
   const patch = (value: Cfg) => set({ approval: { ...approval, stagingLightGate: { ...light, ...value } } });
   return <Card title="Staging light gate" help="Applies to KippiOwl pull requests into main. TechLead reviews the current head. Sensitive changes or an incomplete file list also need Security.">
     <Check id="staging-light-enabled" checked={light.enabled === true} onChange={(enabled) => patch({ enabled })}>Enable the staging light gate</Check>
+    {light.enabled === true ? <Check id="staging-light-auto-request" checked={light.autoRequestReviews === true}
+      onChange={(autoRequestReviews) => patch({ autoRequestReviews })}>Automatically request light reviews</Check> : null}
     {light.enabled === true && cfg.platformAdmin?.autoComplete?.enabled !== true
       ? <Banner tone="warn">Scoped auto-complete must be enabled before a completion can be armed.</Banner> : null}
     <div className="field">
