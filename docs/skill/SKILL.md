@@ -31,7 +31,7 @@ Examples: `... ado_pr_files '{"repository":"KippiOwl","prId":181}'`, `... ado_pr
 ## Looking around (no cloning, no az, no PAT)
 
 - Files and folders: `ado_repo_file_read`, `ado_repo_tree_list`, `ado_repo_branch_find` (any branch, tag or commit).
-- Pipelines and runs: `ado_pipeline_find`, `ado_pipeline_run_find` (add `commit` to ask whether a run exists on exactly that commit), `ado_pipeline_run_get` (add `taskName` or `logId` for a log tail), `ado_pipeline_preview` (expanded YAML, nothing runs).
+- Pipelines and runs: `ado_pipeline_find`, `ado_pipeline_trigger_get` (operators only: the CI trigger settings of pipeline 140, read-only; `expectedRevision` must be 28, the Board-approved revision, and it answers once), `ado_pipeline_run_find` (add `commit` to ask whether a run exists on exactly that commit), `ado_pipeline_run_get` (add `taskName` or `logId` for a log tail), `ado_pipeline_preview` (expanded YAML, nothing runs).
 - Rules and resources: `ado_policy_list` (branch policies), `ado_pipeline_access_get`, `ado_service_connection_find`, `ado_variable_group_find` (names only, never values), `ado_agent_pool_find`, `ado_permissions_get` (what the two plugin identities may do).
 - Operators may ask for `ado_pipeline_create` (created disabled), `ado_pipeline_update` and `ado_repo_create` when the company switched them on; a person always confirms on the issue. `ado_pipeline_run_create` accepts a full `commit` to run exactly that commit. Calling it without `actionId` proposes an attempt: a pending identical attempt is returned, and if the last identical one was already used you get a new action that needs its own fresh approval (never reuse an old approval, never add dummy commits or parameters to get another run). Calling it with an `actionId` only checks or replays that action; an applied one returns its result and queues nothing. There is no tool for branch policies, service connections or variable group values: an administrator does those.
 
@@ -73,7 +73,7 @@ An operator sets who may do what. A tool answers `role_denied` when you lack the
 | Anyone | `ado_health`, `ado_link_list`, `ado_pr_get`, `ado_pr_find`, `ado_pr_files`, `ado_pr_file_read`, `ado_pr_threads_get`, `ado_pipeline_run_get`, `ado_work_item_get`, `ado_link_create` |
 | Author | `ado_pr_create`, `ado_pr_update`, `ado_work_item_update`, `ado_pr_comment_post` |
 | Reviewer | `ado_pr_review_post`, `ado_pr_comment_post`, `ado_release_verdict_post` (only with a configured release function) |
-| Operator | `ado_pr_complete_apply`, `ado_pr_abandon_apply`, `ado_pipeline_run_create`, `ado_pipeline_run_cancel_apply`, `ado_pr_policy_queue_apply`, `ado_environment_find`, `ado_environment_get`, `ado_securefile_find`, `ado_securefile_get`, `ado_securefile_pipeline_permission_get`, `ado_environment_check_create`, `ado_securefile_pipeline_permission_update` |
+| Operator | `ado_pipeline_trigger_get`, `ado_pr_complete_apply`, `ado_pr_abandon_apply`, `ado_pipeline_run_create`, `ado_pipeline_run_cancel_apply`, `ado_pr_policy_queue_apply`, `ado_environment_find`, `ado_environment_get`, `ado_securefile_find`, `ado_securefile_get`, `ado_securefile_pipeline_permission_get`, `ado_environment_check_create`, `ado_securefile_pipeline_permission_update` |
 | Deploy approver (CEO only) | `ado_environment_approval_get`, `ado_environment_approval_post` — no other role grants these |
 
 ## Author flow

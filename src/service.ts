@@ -147,6 +147,21 @@ export class Service {
     }
   }
 
+  /**
+   * The read of `read` on the primary read identity only (ALRAA-3190 review): an authentication or rate-limit refusal is returned to the caller and the
+   * author identity is never tried. The client's own idempotent GET retry is unchanged. Connection bookkeeping matches `read` for these refusals.
+   */
+  async readPrimary<T>(companyId: string, cfg: Config, fn: (api: AdoApi) => Promise<T>): Promise<T> {
+    try {
+      const value = await fn(this.api(companyId, cfg, 'reviewer'));
+      await this.note(companyId, 'reviewer', cfg);
+      return value;
+    } catch (e) {
+      if (e instanceof AdoError && (e.code === 'ado_auth' || e.code === 'ado_rate_limited')) await this.note(companyId, 'reviewer', cfg, e);
+      throw e;
+    }
+  }
+
   async loadPr(companyId: string, cfg: Config, project: ProjectConfig, repo: string, prId: number): Promise<PrSnapshot> {
     return this.read(companyId, cfg, async (api) => {
       const { data: pr } = await api.getPr(project.projectId, repo, prId);

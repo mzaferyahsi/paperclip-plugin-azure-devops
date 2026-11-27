@@ -1,7 +1,7 @@
 {
   "id": "mzaferyahsi.azure-devops",
   "apiVersion": 1,
-  "version": "0.17.6",
+  "version": "0.17.7",
   "minimumHostVersion": "2026.1012.0",
   "displayName": "Azure DevOps",
   "description": "Azure DevOps pull requests, work items and builds as first-class citizens: live link chips, issue tab, brokered agent tools, webhooks and a reconciler.",
@@ -2341,6 +2341,42 @@
           }
         },
         "required": []
+      }
+    },
+    {
+      "name": "ado_pipeline_trigger_get",
+      "displayName": "Get pipeline 140 trigger settings",
+      "description": "Read-only. The effective CI trigger settings of KippiOwl pipeline 140 (organization alroze, project alroze-technologies, repository KippiOwl): the definition revision, the queue state, whether the definition overrides the YAML, and the effective branch filters and batch setting. Refused before any Azure DevOps call unless the fixed target matches and expectedRevision is 28, the revision the Board approved. Nothing is read unless the live revision is 28 too. A field that cannot be read is returned as unknown with a reason. One successful read or one revision mismatch ends the approved read; later calls return already_read without calling Azure DevOps.",
+      "parametersSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "pipelineId": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Must be 140."
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Must be 28, the revision the Board approved."
+          },
+          "yamlCommit": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{40}$",
+            "description": "Full commit whose YAML is read when the definition does not override the YAML. Must be the approved commit."
+          },
+          "project": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Optional. If given, must be alroze-technologies."
+          }
+        },
+        "required": [
+          "pipelineId",
+          "expectedRevision",
+          "yamlCommit"
+        ]
       }
     },
     {

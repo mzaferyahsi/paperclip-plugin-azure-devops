@@ -322,7 +322,7 @@ export class AdoApi {
     return r.value ?? [];
   }
   getBuildDefinition(project: string, id: number) {
-    return this.c.get<{ id?: number; name?: string; path?: string; queueStatus?: string; revision?: number; queue?: { id?: number; name?: string }; process?: { yamlFilename?: string; type?: number }; repository?: { id?: string; name?: string; defaultBranch?: string }; triggers?: Array<{ triggerType?: string }>; variableGroups?: Array<{ name?: string }> }>(`build/definitions/${id}`, undefined, project);
+    return this.c.get<{ id?: number; name?: string; path?: string; queueStatus?: string; revision?: number; queue?: { id?: number; name?: string }; process?: { yamlFilename?: string; type?: number }; repository?: { id?: string; name?: string; defaultBranch?: string }; triggers?: Array<{ triggerType?: string; settingsSourceType?: number; branchFilters?: string[]; batchChanges?: boolean }>; variableGroups?: Array<{ name?: string }> }>(`build/definitions/${id}`, undefined, project);
   }
   async builds(project: string, q: { definitions?: number[]; branchName?: string; repositoryId?: string; result?: string; top: number }) {
     const query: Record<string, string | number | boolean | undefined> = { statusFilter: 'all', queryOrder: 'queueTimeDescending', $top: q.top };

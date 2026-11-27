@@ -87,7 +87,7 @@ test('config validation: defaults, shared secrets, identical identities, role ov
 });
 
 test('tool catalog: host-inferred risk matches the declared class, names unique, no destructive verbs, manifest in sync', () => {
-  assert.equal(TOOLS.length, 56); // 53 + the three scoped auto-complete tools (ALRAA-3157)
+  assert.equal(TOOLS.length, 57); // 53 + the three scoped auto-complete tools (ALRAA-3157) + ado_pipeline_trigger_get (ALRAA-3190)
   const permissionUpdate = TOOLS.find((t) => t.name === 'ado_securefile_pipeline_permission_update')!;
   assert.equal(permissionUpdate.cls, 'G');
   assert.equal(permissionUpdate.role, 'operator');

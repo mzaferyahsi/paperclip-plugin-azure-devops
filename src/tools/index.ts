@@ -3,6 +3,7 @@ import { TOOLS } from './catalog.ts';
 import { audit, checkRunQuota, fail, finish, roleAllowed, ToolError, type RunCtx, type ToolOut } from './common.ts';
 import { makeGatedTools, policyQueueAction } from './gate.ts';
 import { makeExploreTools } from './explore.ts';
+import { makeTriggerTools } from './trigger.ts';
 import { makePlatformTools } from './platform.ts';
 import { makeReadTools } from './read.ts';
 import { makeWriteTools } from './write.ts';
@@ -20,7 +21,7 @@ export type Handler = (args: Record<string, unknown>, run: RunCtx) => Promise<To
 export function makeToolRunner(svc: Service, agentName: (companyId: string, agentId: string) => Promise<string>) {
   const gated = makeGatedTools(svc, agentName);
   const handlers: Record<string, Handler> = {
-    ...makeReadTools(svc), ...makeExploreTools(svc), ...makePlatformTools(svc), ...makeWriteTools(svc, agentName), ...makeReleaseTools(svc), ...makeDeployApprovalTools(svc, agentName), ...makeBundleTools(svc), ...makeStandingTools(svc),
+    ...makeReadTools(svc), ...makeExploreTools(svc), ...makeTriggerTools(svc), ...makePlatformTools(svc), ...makeWriteTools(svc, agentName), ...makeReleaseTools(svc), ...makeDeployApprovalTools(svc, agentName), ...makeBundleTools(svc), ...makeStandingTools(svc),
     ado_pr_complete_apply: gated.ado_pr_complete_apply, ado_pr_abandon_apply: gated.ado_pr_abandon_apply, ado_pipeline_run_create: gated.ado_pipeline_run_create, ado_pr_policy_queue_apply: gated.ado_pr_policy_queue_apply, ado_pipeline_run_cancel_apply: gated.ado_pipeline_run_cancel_apply,
     ado_securefile_pipeline_permission_update: gated.ado_securefile_pipeline_permission_update, ado_variable_group_update: gated.ado_variable_group_update, ado_environment_check_create: gated.ado_environment_check_create,
     ado_pipeline_create: gated.ado_pipeline_create, ado_pipeline_update: gated.ado_pipeline_update, ado_repo_create: gated.ado_repo_create,
@@ -52,7 +53,7 @@ export function makeToolRunner(svc: Service, agentName: (companyId: string, agen
       svc.host.metric('ado.tool.calls', 1, { tool: name, outcome: 'ok' });
       return finish(out);
     } catch (e) {
-      if (!enteredHandler && (name === 'ado_securefile_pipeline_permission_update' || name === 'ado_variable_group_update' || name === 'ado_environment_check_create' || name === 'ado_environment_approval_post')) await audit(svc, svc.host, ctx, name, {}, e instanceof ToolError ? `refused:${e.code}` : 'failed');
+      if (!enteredHandler && (name === 'ado_securefile_pipeline_permission_update' || name === 'ado_variable_group_update' || name === 'ado_environment_check_create' || name === 'ado_environment_approval_post' || name === 'ado_pipeline_trigger_get')) await audit(svc, svc.host, ctx, name, {}, e instanceof ToolError ? `refused:${e.code}` : 'failed');
       svc.host.metric('ado.tool.calls', 1, { tool: name, outcome: 'error' });
       if (!(e instanceof ToolError)) svc.host.log.error('tool failed', { tool: name, error: String((e as Error)?.message ?? e).slice(0, 300), stack: String((e as Error)?.stack ?? '').split('\n').slice(0, 4).join(' | ').slice(0, 500) });
       return finish(fail(e));

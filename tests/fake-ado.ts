@@ -58,6 +58,10 @@ export class FakeAdo {
   patchNoop = false; onApprovalsGet: ((n: number) => void) | null = null; private approvalGets = 0;
   workItems = new Map<number, { id: number; rev: number; fields: Record<string, unknown>; relations?: unknown[] }>();
   files = new Map<string, string>();
+  /** Test hook (ALRAA-3190): build definition fixtures by id, GET only. A fixture replaces the default definition for its id. */
+  definitions = new Map<number, Record<string, unknown>>();
+  /** Test hook (ALRAA-3190): holds every GET of definition 140 until this resolves (an overlapping read in flight). */
+  definitionGate: Promise<void> | null = null;
   environments = [{ id: 9, name: 'staging' }, { id: 10, name: 'production' }];
   secureFiles = [{ id: 'sf1', name: 'staging.yaml', createdOn: '2026-01-01', modifiedOn: '2026-02-01', createdBy: { displayName: 'Creator', emailAddress: 'private@example.com' }, properties: { secret: 'content-secret' }, downloadTicket: 'content-secret' }, { id: 'sf2', name: 'production.yaml' }];
   /** Variable groups created or changed through the API; empty means the static single group is served. Secret values are stored but never returned. */
@@ -263,6 +267,9 @@ export class FakeAdo {
     if (/\/_apis\/build\/definitions\/\d+$/.test(p) && req.method === 'PUT') return send(200, { id: 135, revision: 4 });
     if (/\/_apis\/git\/repositories$/.test(p) && req.method === 'POST') return send(201, { id: 'r9', name: (body as { name: string }).name });
     if (/\/_apis\/build\/definitions$/.test(p)) return send(200, { value: [{ id: 135, name: 'preflight', path: '\\', queueStatus: 'disabled', revision: 3 }] });
+    // ALRAA-3190: a fixture set for an id is served as it is (the trigger tests); every other id keeps the default below.
+    if ((g = /\/_apis\/build\/definitions\/(\d+)$/.exec(p)) && req.method === 'GET' && this.definitionGate && g[1] === '140') await this.definitionGate;
+    if ((g = /\/_apis\/build\/definitions\/(\d+)$/.exec(p)) && req.method === 'GET' && this.definitions.has(Number(g[1]))) return send(200, this.definitions.get(Number(g[1])));
     if ((g = /\/_apis\/build\/definitions\/(\d+)$/.exec(p))) return send(200, { id: Number(g[1]), name: 'preflight', path: '\\', queueStatus: 'disabled', revision: 3, queue: { id: 1, name: 'Default' }, process: { yamlFilename: 'azure-pipelines.yml', type: 2 }, repository: { id: 'r1', name: 'widgets', defaultBranch: 'refs/heads/main' }, triggers: [{ triggerType: 'continuousIntegration' }], variableGroups: [{ name: 'vg-one', variables: { A: { value: 'leaked' } } }], variables: { SECRET: { value: 'leaked' } } });
     if (/\/_apis\/build\/builds$/.test(p)) return send(200, { value: [{ id: 1, status: 'completed', result: 'succeeded', sourceBranch: 'refs/heads/main', sourceVersion: 'c'.repeat(40), reason: 'manual', definition: { id: 135, name: 'preflight' }, requestedFor: { uniqueName: 'x@example.com' } }, { id: 2, status: 'completed', result: 'failed', sourceBranch: 'refs/heads/main', sourceVersion: 'd'.repeat(40), definition: { id: 135, name: 'preflight' } }] });
     if (/\/_apis\/policy\/configurations$/.test(p)) return send(200, { value: [{ id: 9, isEnabled: true, isBlocking: true, type: { displayName: 'Build' }, settings: { buildDefinitionId: 77, displayName: 'validate', scope: [{ refName: 'refs/heads/main' }], note: 'free text must not leak' } }] });
